@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Forms;
 using System.Windows.Media;
@@ -8,10 +9,54 @@ using YaziciCS.Managers;
 
 namespace YaziciCS.UI
 {
-    public partial class FloatingMenu : Window
+    public partial class FloatingMenu : Window, INotifyPropertyChanged
     {
-        private DispatcherTimer hideTimer;
-        public SolidColorBrush ThemeColor { get; set; } = new SolidColorBrush(Colors.RoyalBlue);
+        private readonly DispatcherTimer hideTimer;
+        private readonly object boundsLock = new();
+        private bool cachedVisible;
+        private int cachedLeftPx;
+        private int cachedTopPx;
+        private int cachedRightPx;
+        private int cachedBottomPx;
+        private bool isHiding;
+
+        private SolidColorBrush themeColor = new SolidColorBrush(Colors.RoyalBlue);
+        public SolidColorBrush ThemeColor
+        {
+            get => themeColor;
+            set
+            {
+                themeColor = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ThemeColor)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        /// <summary>
+        /// Arka plan fare kancası thread'inden kilitlenmeden/Dispatcher.Invoke olmadan okunabilen görünürlük durumu.
+        /// </summary>
+        public bool IsMenuVisible
+        {
+            get
+            {
+                lock (boundsLock) return cachedVisible;
+            }
+        }
+
+        /// <summary>
+        /// Verilen fiziksel ekran piksel koordinatının menü sınırları içinde olup olmadığını
+        /// Dispatcher.Invoke gerektirmeden (deadlock riski olmadan) döndürür.
+        /// </summary>
+        public bool IsPointInside(int physX, int physY)
+        {
+            lock (boundsLock)
+            {
+                if (!cachedVisible) return false;
+                return physX >= cachedLeftPx && physX <= cachedRightPx &&
+                       physY >= cachedTopPx && physY <= cachedBottomPx;
+            }
+        }
 
         public FloatingMenu()
         {
@@ -50,6 +95,7 @@ namespace YaziciCS.UI
         /// </summary>
         public void ShowAt(double physCenterX, double physTopY, double physBottomY)
         {
+            isHiding = false;
             UpdateTheme();
 
             // Windows ekran ölçekleme faktörünü (100%, 125%, 150%, 200%) al
@@ -62,11 +108,8 @@ namespace YaziciCS.UI
             double dipTopY = physTopY / scaleY;
             double dipBottomY = physBottomY / scaleY;
 
-            // Çalışma alanı: seçimin bulunduğu EKRANIN çalışma alanı kullanılmalı.
-            // SystemParameters.WorkArea yalnızca ANA ekranı kapsar; çoklu ekran
-            // kurulumunda ikinci ekranda yapılan seçimlerde menü ana ekrana
-            // konumlanır ve kullanıcı tarafından görülemez.
-            Rect workArea = GetWorkAreaForPoint(dipCenterX, dipTopY, scaleX, scaleY);
+            // Çalışma alanı: seçimin bulunduğu EKRANIN çalışma alanı (fiziksel -> DIP)
+            Rect workArea = GetWorkAreaForPoint(physCenterX, physTopY, scaleX, scaleY);
 
             double menuWidth = ActualWidth > 0 ? ActualWidth : (Width > 0 ? Width : 180);
             double menuHeight = ActualHeight > 0 ? ActualHeight : (Height > 0 ? Height : 48);
@@ -78,7 +121,6 @@ namespace YaziciCS.UI
             Left = targetLeft;
 
             // Dikey konumlandırma:
-            // Menü kesinlikle seçili metnin üzerine veya imlecin dibine binmeyecek şekilde:
             // 1. Tercihen seçimin TEPE noktasından 35 DIP yukarıda aç.
             // 2. Ekranın en üstünde yer yoksa seçimin EN ALT noktasından 35 DIP aşağıda aç.
             const double safeOffset = 35;
@@ -86,7 +128,6 @@ namespace YaziciCS.UI
 
             if (targetTop < workArea.Top + 10)
             {
-                // Yukarıda yer yok: seçimin altından güvenli mesafede aç
                 targetTop = dipBottomY + safeOffset;
                 if (targetTop + menuHeight > workArea.Bottom - 10)
                 {
@@ -95,12 +136,11 @@ namespace YaziciCS.UI
             }
             Top = targetTop;
 
+            int durationSec = Math.Max(1, SettingsManager.Current.FloatingMenuDuration);
             hideTimer.Stop();
-            hideTimer.Interval = TimeSpan.FromSeconds(SettingsManager.Current.FloatingMenuDuration);
+            hideTimer.Interval = TimeSpan.FromSeconds(durationSec);
             hideTimer.Start();
 
-            // ÖNCEKI animasyonu temizle: aksi halde yeni animasyon "from" değeri
-            // eski animasyonun bitiş değerinden başlar ve menü hiç görünmez.
             BeginAnimation(OpacityProperty, null);
 
             if (!IsVisible)
@@ -108,14 +148,6 @@ namespace YaziciCS.UI
                 Show();
             }
 
-            // Pencere opaklığı doğrudan 1 yapılır.
-            //
-            // ÖNEMLİ: Opacity ÖZELLİĞİ üzerinde animasyon başlatmak pencereyi
-            // tamamen saydam bırakıyordu (Win32 alpha = 0). WPF'in AllowsTransparency
-            // + per-pixel alpha yolunda Opacity animasyonu, pencere içeriğini
-            // hiç boyamadan yalnızca pencere katmanının alphasını güncelliyor ve
-            // sonuçta hiçbir şey görünmüyordu.
-            // Bu yüzden animasyon pencerenin Opacity'sine değil, İÇERİĞE uygulanır.
             Opacity = 1;
 
             if (menuContent != null)
@@ -129,10 +161,51 @@ namespace YaziciCS.UI
                 menuContent.BeginAnimation(UIElement.OpacityProperty, contentAnim);
             }
 
-            // Topmost ve Z sırasını yeniden uygula (pencere yeniden gösterildiğinde
-            // arka pencerelerin altında kalabiliyor).
             Topmost = true;
-            if (!IsVisible) Show();
+            UpdateCachedPhysicalBounds(scaleX, scaleY, menuWidth, menuHeight);
+        }
+
+        private void UpdateCachedPhysicalBounds(double scaleX, double scaleY, double fallbackWidth, double fallbackHeight)
+        {
+            try
+            {
+                double w = ActualWidth > 0 ? ActualWidth : fallbackWidth;
+                double h = ActualHeight > 0 ? ActualHeight : fallbackHeight;
+
+                Point topLeftPx;
+                Point bottomRightPx;
+
+                if (PresentationSource.FromVisual(this) != null)
+                {
+                    topLeftPx = PointToScreen(new Point(0, 0));
+                    bottomRightPx = PointToScreen(new Point(w, h));
+                }
+                else
+                {
+                    topLeftPx = new Point(Left * scaleX, Top * scaleY);
+                    bottomRightPx = new Point((Left + w) * scaleX, (Top + h) * scaleY);
+                }
+
+                lock (boundsLock)
+                {
+                    cachedVisible = true;
+                    cachedLeftPx = (int)Math.Floor(topLeftPx.X);
+                    cachedTopPx = (int)Math.Floor(topLeftPx.Y);
+                    cachedRightPx = (int)Math.Ceiling(bottomRightPx.X);
+                    cachedBottomPx = (int)Math.Ceiling(bottomRightPx.Y);
+                }
+            }
+            catch
+            {
+                lock (boundsLock)
+                {
+                    cachedVisible = true;
+                    cachedLeftPx = (int)Math.Floor(Left * scaleX);
+                    cachedTopPx = (int)Math.Floor(Top * scaleY);
+                    cachedRightPx = (int)Math.Ceiling((Left + fallbackWidth) * scaleX);
+                    cachedBottomPx = (int)Math.Ceiling((Top + fallbackHeight) * scaleY);
+                }
+            }
         }
 
         /// <summary>
@@ -146,20 +219,19 @@ namespace YaziciCS.UI
                 var screens = Screen.AllScreens;
                 if (screens.Length > 0)
                 {
-                    // Ekranlar DIP koordinatlarında döner; fiziksel piksele çevirip karşılaştır.
+                    // DPI-aware WPF uygulamasında Screen.WorkingArea fiziksel piksel cinsindedir.
                     foreach (var screen in screens)
                     {
-                        var wa = screen.WorkingArea; // System.Drawing.Rectangle (DIP)
-                        Rect bounds = new Rect(wa.Left, wa.Top, wa.Width, wa.Height);
-                        double leftPx = bounds.Left * scaleX;
-                        double topPx = bounds.Top * scaleY;
-                        double rightPx = bounds.Right * scaleX;
-                        double bottomPx = bounds.Bottom * scaleY;
-
-                        if (physX >= leftPx && physX < rightPx &&
-                            physY >= topPx && physY < bottomPx)
+                        var bounds = screen.Bounds;
+                        if (physX >= bounds.Left && physX < bounds.Right &&
+                            physY >= bounds.Top && physY < bounds.Bottom)
                         {
-                            return bounds;
+                            var wa = screen.WorkingArea;
+                            return new Rect(
+                                wa.Left / scaleX,
+                                wa.Top / scaleY,
+                                wa.Width / scaleX,
+                                wa.Height / scaleY);
                         }
                     }
                 }
@@ -172,13 +244,25 @@ namespace YaziciCS.UI
         public void HideMenu(bool actionExecuted = false)
         {
             hideTimer.Stop();
+
+            lock (boundsLock)
+            {
+                cachedVisible = false;
+            }
+
             if (!actionExecuted)
             {
                 SelectionManager.OnMenuDismissed();
             }
 
-            // Animasyon pencerenin Opacity'sine değil İÇERİĞE uygulanır.
-            // (Pencere Opacity'sinde animasyon, pencereyi tamamen saydam bırakıyordu.)
+            if (!IsVisible)
+            {
+                isHiding = false;
+                return;
+            }
+
+            isHiding = true;
+
             if (menuContent != null)
             {
                 menuContent.BeginAnimation(UIElement.OpacityProperty, null);
@@ -188,6 +272,9 @@ namespace YaziciCS.UI
                 };
                 anim.Completed += (s, e) =>
                 {
+                    // Bu arada ShowAt() çağrıldıysa yeni açılan menüyü sakın gizleme!
+                    if (!isHiding) return;
+                    isHiding = false;
                     menuContent.BeginAnimation(UIElement.OpacityProperty, null);
                     menuContent.Opacity = 1;
                     Hide();
@@ -196,13 +283,9 @@ namespace YaziciCS.UI
             }
             else
             {
+                isHiding = false;
                 Hide();
             }
-        }
-
-        private async void BtnFix_Click(object sender, RoutedEventArgs e)
-        {
-            BtnImprove_Click(sender, e);
         }
 
         private async void BtnImprove_Click(object sender, RoutedEventArgs e)

@@ -5,8 +5,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
-using System.Windows.Media;
-using YaziciCS.Services;
 using YaziciCS.UI;
 
 namespace YaziciCS.Managers
@@ -15,64 +13,11 @@ namespace YaziciCS.Managers
     {
         public const uint APP_INPUT_SIGNATURE = 0x00485A59; // 'HZY'
 
+        private const int MaxUiaAncestorDepth = 12;
+        private const int MaxSelectionChars = 50_000;
+
         private static GlobalMouseHook? mouseHook;
         private static FloatingMenu? menu;
-
-        // NOT: Win32 INPUT yapısı x64'te 40 bayt olmalıdır (type + 4 bayt hizalama + 32 baytlık union).
-        // Union'un MOUSEINPUT kolu da tanımlanmalıdır; aksi halde Marshal boyutu 32 çıkar ve
-        // SendInput(cbSize=32) sessizce BAŞARISIZ olur (girdi hiç enjekte edilmez).
-        [StructLayout(LayoutKind.Sequential)]
-        private struct INPUT
-        {
-            public uint type;
-            public INPUTUNION u;
-        }
-
-        [StructLayout(LayoutKind.Explicit)]
-        private struct INPUTUNION
-        {
-            [FieldOffset(0)] public MOUSEINPUT mi;
-            [FieldOffset(0)] public KEYBDINPUT ki;
-            [FieldOffset(0)] public HARDWAREINPUT hi;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MOUSEINPUT
-        {
-            public int dx;
-            public int dy;
-            public uint mouseData;
-            public uint dwFlags;
-            public uint time;
-            public UIntPtr dwExtraInfo;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct KEYBDINPUT
-        {
-            public ushort wVk;
-            public ushort wScan;
-            public uint dwFlags;
-            public uint time;
-            public UIntPtr dwExtraInfo;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct HARDWAREINPUT
-        {
-            public uint uMsg;
-            public ushort wParamL;
-            public ushort wParamH;
-        }
-
-        private const uint INPUT_KEYBOARD = 1;
-        private const uint KEYEVENTF_KEYUP = 0x0002;
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetClipboardSequenceNumber();
 
         [DllImport("user32.dll")]
         private static extern uint GetDoubleClickTime();
@@ -81,7 +26,7 @@ namespace YaziciCS.Managers
         private static extern int GetSystemMetrics(int nIndex);
 
         [DllImport("user32.dll")]
-        private static extern short GetKeyState(int nVirtKey);
+        private static extern short GetAsyncKeyState(int vKey);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT
@@ -110,11 +55,12 @@ namespace YaziciCS.Managers
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
-        private const ushort VK_CONTROL = 0x11;
-        private const ushort VK_C = 0x43;
         private const int VK_SHIFT = 0x10;
 
         private const int SM_CXDOUBLECLK = 36;
@@ -122,23 +68,26 @@ namespace YaziciCS.Managers
         private const int SM_CXDRAG = 68;
         private const int SM_CYDRAG = 69;
 
+        private static readonly uint CurrentProcessId = (uint)Environment.ProcessId;
+
         private static int downX, downY;
         private static int lastUpX, lastUpY;
-        private static int lastUpTime;
+        private static long lastUpTime;
         private static int clickCount;
         private static int currentRequestId;
 
-        // Seçili metin (pano kirletilmeden, UIA veya Ctrl+C yoluyla okunur).
-        private static string? selectedText;
+        // Seçili metin yalnızca salt-okunur UI Automation ile okunur; pano ASLA değiştirilmez.
+        private static volatile string? selectedText;
 
         /// <summary>
-        /// Fare ile seçilen metni döndürür. Pano bu aşamada değiştirilmez.
+        /// Fare veya klavye ile seçilen metni döndürür. Pano hiçbir zaman değiştirilmez.
         /// </summary>
         public static string? GetSelectedText() => selectedText;
 
         public static void Initialize(FloatingMenu floatingMenu)
         {
             menu = floatingMenu;
+            mouseHook?.Dispose();
             mouseHook = new GlobalMouseHook();
             mouseHook.LeftButtonDown += OnLeftButtonDown;
             mouseHook.LeftButtonUp += OnLeftButtonUp;
@@ -148,6 +97,23 @@ namespace YaziciCS.Managers
         {
             downX = x;
             downY = y;
+
+            if (IsInsideMenu(x, y))
+            {
+                return;
+            }
+
+            // Menü dışına tıklandı: bekleyen seçim kontrollerini iptal et ve menü açıksa kapat.
+            Interlocked.Increment(ref currentRequestId);
+            selectedText = null;
+
+            if (menu != null && menu.IsMenuVisible)
+            {
+                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                {
+                    menu?.HideMenu();
+                });
+            }
         }
 
         private static void OnLeftButtonUp(int x, int y)
@@ -157,7 +123,7 @@ namespace YaziciCS.Managers
                 return;
             }
 
-            int now = Environment.TickCount;
+            long now = Environment.TickCount64;
 
             int dragDistX = Math.Abs(x - downX);
             int dragDistY = Math.Abs(y - downY);
@@ -172,16 +138,16 @@ namespace YaziciCS.Managers
             int doubleClickDistY = GetSystemMetrics(SM_CYDOUBLECLK);
             if (doubleClickDistY <= 0) doubleClickDistY = 4;
 
-            int timeSinceLastUp = unchecked(now - lastUpTime);
+            long timeSinceLastUp = now - lastUpTime;
             bool isNearLastClick = Math.Abs(x - lastUpX) <= doubleClickDistX && Math.Abs(y - lastUpY) <= doubleClickDistY;
 
-            bool isDoubleClick = false;
-            if (timeSinceLastUp >= 0 && timeSinceLastUp <= (int)doubleClickTime && isNearLastClick)
+            bool isMultiClick = false;
+            if (lastUpTime > 0 && timeSinceLastUp >= 0 && timeSinceLastUp <= doubleClickTime && isNearLastClick)
             {
                 clickCount++;
                 if (clickCount >= 2)
                 {
-                    isDoubleClick = true;
+                    isMultiClick = true;
                 }
             }
             else
@@ -193,90 +159,65 @@ namespace YaziciCS.Managers
             lastUpY = y;
             lastUpTime = now;
 
-            bool isShift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool isShift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
-            if (isDrag || isDoubleClick || isShift)
+            if (isDrag || isMultiClick || isShift)
             {
-                // Seçimin tüm dikey alanını belirle (çok satırlı seçimlerde en tepe ve en dip satırlar)
                 int topY = Math.Min(downY, y);
                 int bottomY = Math.Max(downY, y);
                 int centerX = isDrag ? ((downX + x) / 2) : x;
+                int startX = downX;
+                int startY = downY;
 
-                TriggerSelectionCheck(centerX, topY, bottomY);
+                TriggerSelectionCheck(centerX, topY, bottomY, hasMousePoints: true, startX, startY, x, y);
             }
             else
             {
-                // Tek durağan tıklama: menü açıksa kapat
-                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                selectedText = null;
+                if (menu != null && menu.IsMenuVisible)
                 {
-                    if (menu != null && menu.IsVisible)
+                    Application.Current?.Dispatcher?.BeginInvoke(() =>
                     {
-                        menu.HideMenu();
-                    }
-                });
+                        menu?.HideMenu();
+                    });
+                }
             }
         }
 
         private static bool IsInsideMenu(int physX, int physY)
         {
-            if (menu == null) return false;
-            bool inside = false;
-            try
-            {
-                Application.Current?.Dispatcher?.Invoke(() =>
-                {
-                    if (menu != null && menu.IsVisible)
-                    {
-                        if (menu.IsMouseOver)
-                        {
-                            inside = true;
-                            return;
-                        }
-
-                        // Windows DPI ölçeklemesini (125%, 150%) hesaba katarak fiziksel pikseli DIP'e çevir
-                        var dpi = VisualTreeHelper.GetDpi(menu);
-                        double scaleX = dpi.DpiScaleX > 0 ? dpi.DpiScaleX : 1.0;
-                        double scaleY = dpi.DpiScaleY > 0 ? dpi.DpiScaleY : 1.0;
-
-                        double dipX = physX / scaleX;
-                        double dipY = physY / scaleY;
-
-                        inside = dipX >= menu.Left && dipX <= menu.Left + menu.ActualWidth &&
-                                 dipY >= menu.Top && dipY <= menu.Top + menu.ActualHeight;
-                    }
-                });
-            }
-            catch { }
-            return inside;
+            return menu != null && menu.IsPointInside(physX, physY);
         }
 
-        private static void TriggerSelectionCheck(int centerX, int topY, int bottomY)
+        private static void TriggerSelectionCheck(
+            int centerX, int topY, int bottomY,
+            bool hasMousePoints, int startX, int startY, int endX, int endY)
         {
             int reqId = Interlocked.Increment(ref currentRequestId);
             Task.Run(async () =>
             {
-                await Task.Delay(120);
+                // Hedef uygulamanın seçimi tamamlamasını (ve olası 3. tıklamayı) kısa süre bekle.
+                await Task.Delay(130);
                 if (reqId != currentRequestId) return;
 
-                await CheckSelectionAsync(centerX, topY, bottomY, reqId);
+                await CheckSelectionAsync(centerX, topY, bottomY, reqId, hasMousePoints, startX, startY, endX, endY);
             });
         }
 
         /// <summary>
-        /// Ctrl+A veya klavye seçim kısayolu kullanıldığında yüzen menüyü tetikler.
+        /// Ctrl+A kullanıldığında yüzen menüyü yalnızca salt-okunur UI Automation ile kontrol eder.
+        /// Pano kesinlikle değiştirilmez ve sahte Ctrl+C gönderilmez.
         /// </summary>
         public static void TriggerSelectionCheckFromKeyboard()
         {
             int reqId = Interlocked.Increment(ref currentRequestId);
             Task.Run(async () =>
             {
-                // Aktif uygulamanın (Chrome, Word, Notepad vb.) Ctrl+A seçimini tamamlamasını bekle
-                await Task.Delay(130);
+                await Task.Delay(140);
                 if (reqId != currentRequestId) return;
 
                 int cx = 0, ty = 0, by = 0;
 
-                // 1. Mevcut fare imleci konumunu al
                 if (GetCursorPos(out POINT pt))
                 {
                     cx = pt.X;
@@ -284,7 +225,6 @@ namespace YaziciCS.Managers
                     by = pt.Y + 10;
                 }
 
-                // 2. İmleç ekran dışındaysa veya (0,0) ise aktif pencerenin merkezini kullan
                 IntPtr fg = GetForegroundWindow();
                 if (fg != IntPtr.Zero && GetWindowRect(fg, out RECT winRect))
                 {
@@ -296,127 +236,122 @@ namespace YaziciCS.Managers
                     }
                 }
 
-                await CheckSelectionAsync(cx, ty, by, reqId);
+                await CheckSelectionAsync(cx, ty, by, reqId, hasMousePoints: false, 0, 0, 0, 0);
             });
         }
 
-        private static async Task CheckSelectionAsync(int centerX, int topY, int bottomY, int reqId)
+        public static void HideMenuIfVisible()
+        {
+            Interlocked.Increment(ref currentRequestId);
+            selectedText = null;
+
+            if (menu != null && menu.IsMenuVisible)
+            {
+                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                {
+                    menu?.HideMenu();
+                });
+            }
+        }
+
+        private static async Task CheckSelectionAsync(
+            int centerX, int topY, int bottomY, int reqId,
+            bool hasMousePoints, int startX, int startY, int endX, int endY)
         {
             try
             {
-                // 1. Panoyu kirletmeden önce UI Automation ile seçili metni ve kesin ekran koordinatlarını oku
-                string? uiText = GetSelectedTextViaUIAutomation(out double? uiaCenterX, out double? uiaTopY, out double? uiaBottomY);
-                if (uiText != null)
-                {
-                    string trimmedUi = uiText.Trim();
-                    // En az 2 harfli kelimeleri ("ev", "su", "at", "to", "go") kabul et
-                    if (trimmedUi.Length >= 2 && CountLetters(trimmedUi) >= 2)
-                    {
-                        // ÖNEMLİ: Pano burada DEĞİŞTİRİLMEZ. Sadece seçilen metin bellekte tutulur.
-                        selectedText = trimmedUi;
-
-                        double finalCenterX = uiaCenterX ?? centerX;
-                        double finalTopY = uiaTopY ?? topY;
-                        double finalBottomY = uiaBottomY ?? bottomY;
-
-                        Application.Current?.Dispatcher?.BeginInvoke(() =>
-                        {
-                            if (reqId == currentRequestId)
-                            {
-                                menu?.ShowAt(finalCenterX, finalTopY, finalBottomY);
-                            }
-                        });
-                        return;
-                    }
-                    else
-                    {
-                        // UI Automation odaklı öğeyi buldu ve seçimi okudu.
-                        // Ancak seçim sadece boşluk (" "), noktalama veya yetersiz karakter.
-                        // Dolayısıyla gereksiz yere Ctrl+C simülasyonu yapıp panoyu kirletmeye asla gerek YOK.
-                        selectedText = null;
-                        Application.Current?.Dispatcher?.BeginInvoke(() =>
-                        {
-                            menu?.HideMenu();
-                        });
-                        return;
-                    }
-                }
-
-                // 2. UI Automation metin döndüremediyse (Chromium, Word, bazı Win32 pencereler)
-                //    Ctrl+C simülasyonu ile panoya kopyalayıp metni oradan okuyoruz.
-                if (IsConsoleWindowActive())
+                // Kendi pencerelerimiz (Ayarlar, Sözlük, Çeviri Sonucu vb.) aktifken yüzen menü açma.
+                if (IsOwnWindowActive())
                 {
                     return;
                 }
 
-                uint oldSeq = GetClipboardSequenceNumber();
-                string oldClipboard = await TextService.GetClipboardTextAsync();
-                bool clipboardModified = false;
+                IntPtr fgHwnd = GetForegroundWindow();
 
-                try
+                // 1. Önce Windows 10/11 yerel COM UIA3 (CUIAutomation8) ile seçili metni oku.
+                //    (Chrome, Edge, Firefox, Windows 11 Notepad, Word, Win32 Edit/RichEdit destekler)
+                //    ÖNEMLİ: Asla sahte Ctrl+C gönderilmez ve pano asla okunmaz/yazılmaz.
+                string? uiText = Uia3SelectionReader.TryGetSelectedText(
+                    fgHwnd, hasMousePoints, startX, startY, endX, endY,
+                    out double? uiaCenterX, out double? uiaTopY, out double? uiaBottomY);
+
+                // 2. UIA3 sonuç vermezse klasik .NET UIA2 yedeğini dene (hâlâ %100 salt-okunur).
+                if (string.IsNullOrWhiteSpace(uiText))
                 {
-                    // Modern ve atomik SendInput ile Ctrl+C simülasyonu
-                    SimulateCtrlC();
+                    string? uia2Text = GetSelectedTextViaUIAutomation(
+                        hasMousePoints, startX, startY, endX, endY,
+                        out double? uia2Cx, out double? uia2Ty, out double? uia2By);
 
-                    await Task.Delay(110);
-
-                    uint newSeq = GetClipboardSequenceNumber();
-                    string newClipboard = await TextService.GetClipboardTextAsync();
-
-                    bool changed = (newSeq != oldSeq) || (newClipboard != oldClipboard);
-                    if (changed)
+                    if (!string.IsNullOrWhiteSpace(uia2Text))
                     {
-                        clipboardModified = true;
+                        uiText = uia2Text;
+                        uiaCenterX = uia2Cx;
+                        uiaTopY = uia2Ty;
+                        uiaBottomY = uia2By;
                     }
-
-                    if (reqId != currentRequestId)
+                    else if (uiText == null)
                     {
-                        return;
+                        uiText = uia2Text;
                     }
+                }
 
-                    if (!changed || string.IsNullOrWhiteSpace(newClipboard))
+                // 3. Chromium/Firefox ilk sorguda erişilebilirlik ağacını geç uyandırabilir.
+                //    Yalnızca tarayıcı pencerelerinde ve henüz TextPattern bulunamadıysa,
+                //    salt-okunur WM_GETOBJECT ile uyandırıp tek bir kısa tekrar dene.
+                if (uiText == null && IsLazyUiaBrowserActive(fgHwnd))
+                {
+                    Uia3SelectionReader.WakeBrowserAccessibility(fgHwnd);
+                    await Task.Delay(140);
+                    if (reqId != currentRequestId) return;
+
+                    uiText = Uia3SelectionReader.TryGetSelectedText(
+                        fgHwnd, hasMousePoints, startX, startY, endX, endY,
+                        out uiaCenterX, out uiaTopY, out uiaBottomY);
+                }
+
+                if (reqId != currentRequestId) return;
+
+                if (string.IsNullOrWhiteSpace(uiText))
+                {
+                    selectedText = null;
+                    if (menu != null && menu.IsMenuVisible)
                     {
-                        selectedText = null;
-                        return;
-                    }
-
-                    string trimmed = newClipboard.Trim();
-                    int letterCount = CountLetters(trimmed);
-
-                    // En az 2 harf seçilmiş olmalı
-                    if (trimmed.Length < 2 || letterCount < 2)
-                    {
-                        selectedText = null;
                         Application.Current?.Dispatcher?.BeginInvoke(() =>
                         {
                             menu?.HideMenu();
                         });
-                        return;
                     }
-
-                    // Geçerli metin seçildi: belleğe kaydet (yüzen menü butonları buradan okur)
-                    selectedText = trimmed;
-
-                    Application.Current?.Dispatcher?.BeginInvoke(() =>
-                    {
-                        if (reqId == currentRequestId)
-                        {
-                            menu?.ShowAt(centerX, topY, bottomY);
-                        }
-                    });
+                    return;
                 }
-                finally
+
+                string trimmedUi = uiText.Trim();
+                // En az 2 harfli kelimeleri ("ev", "su", "at", "to", "go") kabul et
+                if (trimmedUi.Length < 2 || CountLetters(trimmedUi) < 2)
                 {
-                    // KRİTİK: Kullanıcı sadece seçim yaptı (veya boşluk seçti);
-                    // Kullanıcının panosundaki kopyalanmış veriler (örneğin az önce çevrilmiş metin)
-                    // ASLA bozulmamalı ve silinmemelidir.
-                    // Bu nedenle, Ctrl+C simülasyonu panoyu değiştirmişse, orijinal pano içeriği
-                    // her koşulda (boşluk seçimi, yetersiz karakter, iptal veya geçerli seçim) eksiksiz geri yüklenir.
-                    if (clipboardModified)
+                    selectedText = null;
+                    if (menu != null && menu.IsMenuVisible)
                     {
-                        await RestoreClipboardSafelyAsync(oldClipboard);
+                        Application.Current?.Dispatcher?.BeginInvoke(() =>
+                        {
+                            menu?.HideMenu();
+                        });
                     }
+                    return;
                 }
+
+                selectedText = trimmedUi;
+
+                double finalCenterX = uiaCenterX ?? centerX;
+                double finalTopY = uiaTopY ?? topY;
+                double finalBottomY = uiaBottomY ?? bottomY;
+
+                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                {
+                    if (reqId == currentRequestId)
+                    {
+                        menu?.ShowAt(finalCenterX, finalTopY, finalBottomY);
+                    }
+                });
             }
             catch (Exception ex)
             {
@@ -424,133 +359,329 @@ namespace YaziciCS.Managers
             }
         }
 
-        private static async Task RestoreClipboardSafelyAsync(string originalText)
+        /// <summary>
+        /// Kullanıcı Ctrl+Shift+Space ile açıkça istediğinde, önce UIA3/UIA2 ile seçili metni,
+        /// yoksa panodaki metni kullanarak yüzen menüyü imleç konumunda açar.
+        /// (VS Code Monaco, PDF okuyucu vb. UIA desteklemeyen uygulamalar için %100 güvenli yol.)
+        /// </summary>
+        public static void ShowMenuOnDemand()
         {
-            try
+            int reqId = Interlocked.Increment(ref currentRequestId);
+            Task.Run(async () =>
             {
-                // Hedef uygulamanın (Chrome, Word vb.) kopyalama ve pano kilidini bırakmasını bekle
-                await Task.Delay(40);
-                await TextService.SetClipboardTextAsync(originalText);
-
-                // Gecikmeli WM_COPY / race condition koruması:
-                // Tarayıcı arka plan thread'i geç yazmışsa tekrar doğrula
-                await Task.Delay(40);
-                string current = await TextService.GetClipboardTextAsync();
-                if (current != originalText)
+                try
                 {
-                    await TextService.SetClipboardTextAsync(originalText);
+                    int cx = 0, ty = 0, by = 0;
+                    if (GetCursorPos(out POINT pt))
+                    {
+                        cx = pt.X;
+                        ty = pt.Y - 10;
+                        by = pt.Y + 10;
+                    }
+
+                    IntPtr fgHwnd = GetForegroundWindow();
+                    string? text = Uia3SelectionReader.TryGetSelectedText(
+                        fgHwnd, hasMousePoints: false, 0, 0, 0, 0,
+                        out double? uiaCx, out double? uiaTy, out double? uiaBy);
+
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        text = GetSelectedTextViaUIAutomation(
+                            hasMousePoints: false, 0, 0, 0, 0,
+                            out uiaCx, out uiaTy, out uiaBy);
+                    }
+
+                    if (string.IsNullOrWhiteSpace(text) && Services.TextService.HasClipboardText())
+                    {
+                        text = await Services.TextService.GetClipboardTextAsync();
+                        uiaCx = null;
+                        uiaTy = null;
+                        uiaBy = null;
+                    }
+
+                    if (reqId != currentRequestId) return;
+
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        ActionHandler.ShowNotification?.Invoke(
+                            "Metin Bulunamadı",
+                            "Önce metni seçin veya Ctrl+C ile kopyalayıp tekrar deneyin.",
+                            "#3498db");
+                        return;
+                    }
+
+                    selectedText = text.Trim();
+
+                    double finalCx = uiaCx ?? cx;
+                    double finalTy = uiaTy ?? ty;
+                    double finalBy = uiaBy ?? by;
+
+                    Application.Current?.Dispatcher?.BeginInvoke(() =>
+                    {
+                        if (reqId == currentRequestId)
+                        {
+                            menu?.ShowAt(finalCx, finalTy, finalBy);
+                        }
+                    });
                 }
-            }
-            catch (Exception ex)
-            {
-                CrashLogger.Log(ex, "SelectionManager.RestoreClipboardSafelyAsync");
-            }
+                catch (Exception ex)
+                {
+                    CrashLogger.Log(ex, "SelectionManager.ShowMenuOnDemand");
+                }
+            });
         }
 
-        public static void SimulateCtrlC()
-        {
-            INPUT[] inputs = new INPUT[4];
-
-            // Ctrl DOWN
-            inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].u.ki = new KEYBDINPUT { wVk = VK_CONTROL, dwExtraInfo = (UIntPtr)APP_INPUT_SIGNATURE };
-
-            // C DOWN
-            inputs[1].type = INPUT_KEYBOARD;
-            inputs[1].u.ki = new KEYBDINPUT { wVk = VK_C, dwExtraInfo = (UIntPtr)APP_INPUT_SIGNATURE };
-
-            // C UP
-            inputs[2].type = INPUT_KEYBOARD;
-            inputs[2].u.ki = new KEYBDINPUT { wVk = VK_C, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = (UIntPtr)APP_INPUT_SIGNATURE };
-
-            // Ctrl UP
-            inputs[3].type = INPUT_KEYBOARD;
-            inputs[3].u.ki = new KEYBDINPUT { wVk = VK_CONTROL, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = (UIntPtr)APP_INPUT_SIGNATURE };
-
-            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
-            if (sent != inputs.Length)
-            {
-                CrashLogger.Log(new InvalidOperationException(
-                    $"SendInput başarısız: {sent}/{inputs.Length} girdi gönderildi (cbSize={Marshal.SizeOf(typeof(INPUT))})."),
-                    "SelectionManager.SimulateCtrlC");
-            }
-        }
-
-        private static string? GetSelectedTextViaUIAutomation(out double? centerX, out double? topY, out double? bottomY)
+        private static string? GetSelectedTextViaUIAutomation(
+            bool hasMousePoints, int startX, int startY, int endX, int endY,
+            out double? centerX, out double? topY, out double? bottomY)
         {
             centerX = null;
             topY = null;
             bottomY = null;
 
+            bool sawTextPattern = false;
+
+            // 1. Önce odaklı öğeyi ve üst ebeveynlerini (Chrome/Edge Document, Word vb.) kontrol et
             try
             {
                 var focused = AutomationElement.FocusedElement;
-                if (focused == null) return null;
-
-                if (focused.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) &&
-                    patternObj is TextPattern textPattern)
+                if (focused != null)
                 {
-                    var selections = textPattern.GetSelection();
-                    if (selections == null || selections.Length == 0)
+                    if (TryExtractSelectionFromElementOrAncestors(
+                            focused, out string? text, out centerX, out topY, out bottomY, out bool foundPattern))
                     {
-                        return "";
+                        return text;
                     }
+                    if (foundPattern) sawTextPattern = true;
 
-                    var sb = new StringBuilder();
-                    double minTop = double.MaxValue;
-                    double maxBottom = double.MinValue;
-                    double midX = 0;
-                    bool hasRect = false;
-
-                    foreach (var sel in selections)
+                    // Ctrl+A gibi klavye seçimlerinde odaklı öğe kapsayıcı (Pane/Window) ise
+                    // doğrudan alt çocuklarda Document/Edit ara (derin ağaç taraması yapmadan).
+                    if (!hasMousePoints)
                     {
-                        sb.Append(sel.GetText(-1));
+                        var docOrEdit = focused.FindFirst(
+                            TreeScope.Children,
+                            new OrCondition(
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
 
-                        var rects = sel.GetBoundingRectangles();
-                        if (rects != null && rects.Length > 0)
+                        if (docOrEdit != null &&
+                            TryReadSelectionFromTextPattern(docOrEdit, out text, out centerX, out topY, out bottomY, out foundPattern))
                         {
-                            foreach (var r in rects)
-                            {
-                                if (r.Width > 0 && r.Height > 0)
-                                {
-                                    if (r.Top < minTop) minTop = r.Top;
-                                    if (r.Bottom > maxBottom) maxBottom = r.Bottom;
-                                    midX = r.Left + (r.Width / 2);
-                                    hasRect = true;
-                                }
-                            }
+                            return text;
                         }
+                        if (foundPattern) sawTextPattern = true;
                     }
-
-                    if (hasRect)
-                    {
-                        centerX = midX;
-                        topY = minTop;
-                        bottomY = maxBottom;
-                    }
-
-                    return sb.ToString();
                 }
             }
             catch
             {
-                // UI Automation odaklı öğe yanıt vermiyorsa sessizce null dön
+                // Odaklı öğe UIA'ya yanıt vermiyorsa FromPoint ile devam et
             }
-            return null;
+
+            // 2. Fare noktalarından (orta nokta, bitiş noktası, başlangıç noktası) öğeyi bul ve üst ebeveynlere çık
+            if (hasMousePoints)
+            {
+                int midX = (startX + endX) / 2;
+                int midY = (startY + endY) / 2;
+
+                (int px, int py)[] probePoints = (startX == endX && startY == endY)
+                    ? new[] { (endX, endY) }
+                    : new[] { (midX, midY), (endX, endY), (startX, startY) };
+
+                foreach (var (px, py) in probePoints)
+                {
+                    try
+                    {
+                        var el = AutomationElement.FromPoint(new Point(px, py));
+                        if (el != null)
+                        {
+                            if (TryExtractSelectionFromElementOrAncestors(
+                                    el, out string? text, out centerX, out topY, out bottomY, out bool foundPattern))
+                            {
+                                return text;
+                            }
+                            if (foundPattern) sawTextPattern = true;
+                        }
+                    }
+                    catch
+                    {
+                        // Noktadaki öğe yanıt vermiyorsa sıradaki noktayı dene
+                    }
+                }
+            }
+
+            // TextPattern destekleyen bir öğe bulduk ama seçili metin boşsa "" dön (null yerine).
+            return sawTextPattern ? "" : null;
         }
 
-        private static bool IsConsoleWindowActive()
+        private static bool TryExtractSelectionFromElementOrAncestors(
+            AutomationElement startElement,
+            out string? text,
+            out double? centerX,
+            out double? topY,
+            out double? bottomY,
+            out bool foundAnyTextPattern)
+        {
+            text = null;
+            centerX = null;
+            topY = null;
+            bottomY = null;
+            foundAnyTextPattern = false;
+
+            AutomationElement? current = startElement;
+            var walker = TreeWalker.ControlViewWalker;
+
+            for (int depth = 0; depth < MaxUiaAncestorDepth && current != null; depth++)
+            {
+                if (TryReadSelectionFromTextPattern(
+                        current, out string? candidate, out double? cx, out double? ty, out double? by, out bool hasPattern))
+                {
+                    text = candidate;
+                    centerX = cx;
+                    topY = ty;
+                    bottomY = by;
+                    foundAnyTextPattern = true;
+                    return true;
+                }
+
+                if (hasPattern)
+                {
+                    foundAnyTextPattern = true;
+                }
+
+                try
+                {
+                    if (current == AutomationElement.RootElement ||
+                        current.Current.ControlType == ControlType.Window)
+                    {
+                        break;
+                    }
+
+                    current = walker.GetParent(current);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryReadSelectionFromTextPattern(
+            AutomationElement element,
+            out string? text,
+            out double? centerX,
+            out double? topY,
+            out double? bottomY,
+            out bool hasTextPattern)
+        {
+            text = null;
+            centerX = null;
+            topY = null;
+            bottomY = null;
+            hasTextPattern = false;
+
+            try
+            {
+                if (!element.TryGetCurrentPattern(TextPattern.Pattern, out object patternObj) ||
+                    patternObj is not TextPattern textPattern)
+                {
+                    return false;
+                }
+
+                hasTextPattern = true;
+
+                var selections = textPattern.GetSelection();
+                if (selections == null || selections.Length == 0)
+                {
+                    return false;
+                }
+
+                var sb = new StringBuilder();
+                double minLeft = double.MaxValue;
+                double maxRight = double.MinValue;
+                double minTop = double.MaxValue;
+                double maxBottom = double.MinValue;
+                bool hasRect = false;
+
+                foreach (var sel in selections)
+                {
+                    int remaining = MaxSelectionChars - sb.Length;
+                    if (remaining <= 0) break;
+
+                    string chunk = sel.GetText(remaining);
+                    if (!string.IsNullOrEmpty(chunk))
+                    {
+                        sb.Append(chunk);
+                    }
+
+                    var rects = sel.GetBoundingRectangles();
+                    if (rects != null && rects.Length > 0)
+                    {
+                        foreach (var r in rects)
+                        {
+                            if (r.Width > 0 && r.Height > 0 && !double.IsInfinity(r.Left) && !double.IsNaN(r.Left))
+                            {
+                                if (r.Left < minLeft) minLeft = r.Left;
+                                if (r.Right > maxRight) maxRight = r.Right;
+                                if (r.Top < minTop) minTop = r.Top;
+                                if (r.Bottom > maxBottom) maxBottom = r.Bottom;
+                                hasRect = true;
+                            }
+                        }
+                    }
+                }
+
+                string result = sb.ToString();
+                if (string.IsNullOrWhiteSpace(result))
+                {
+                    return false;
+                }
+
+                if (hasRect)
+                {
+                    centerX = (minLeft + maxRight) / 2.0;
+                    topY = minTop;
+                    bottomY = maxBottom;
+                }
+
+                text = result;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsOwnWindowActive()
         {
             try
             {
                 IntPtr hwnd = GetForegroundWindow();
+                if (hwnd == IntPtr.Zero) return false;
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                return pid == CurrentProcessId;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsLazyUiaBrowserActive(IntPtr hwnd)
+        {
+            try
+            {
                 if (hwnd == IntPtr.Zero) return false;
 
                 var sb = new StringBuilder(256);
                 GetClassName(hwnd, sb, sb.Capacity);
                 string className = sb.ToString();
 
-                return className == "ConsoleWindowClass" || className == "CASCADIA_HOSTING_WINDOW_CLASS";
+                return className.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal) ||
+                       className == "MozillaWindowClass";
             }
             catch
             {
@@ -580,7 +711,8 @@ namespace YaziciCS.Managers
 
         public static void Shutdown()
         {
-            mouseHook?.Dispose();
+            var hook = Interlocked.Exchange(ref mouseHook, null);
+            hook?.Dispose();
         }
     }
 }

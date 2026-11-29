@@ -1,10 +1,13 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using YaziciCS.Managers;
 using YaziciCS.Services;
@@ -13,13 +16,27 @@ namespace YaziciCS.UI
 {
     public partial class VoiceRecordingWindow : Window
     {
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+
         private DispatcherTimer _timer;
         private int _elapsedSeconds = 0;
         private Task<bool>? _recordingTask;
         private string _tempFilePath = "";
-        private readonly Brush _idleBarBrush = new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B));
+        private readonly Brush _idleBarBrush = new SolidColorBrush(Color.FromRgb(0x1E, 0x24, 0x33));
         private readonly Brush _activeBarBrush;
         private readonly Random _rand = new Random();
+        private Storyboard? _recPulseStoryboard;
 
         // 20 frekans çubuğu için Gaussian çan eğrisi çarpanları (merkez daha yüksek)
         private static readonly float[] BarWeights = new float[]
@@ -32,14 +49,16 @@ namespace YaziciCS.UI
         {
             InitializeComponent();
 
-            // Neon zümrüt/turkuaz dalga degrade fırçası
+            // Neon Mor/İndigo/Gül degrade fırçası
             var gradient = new LinearGradientBrush
             {
                 StartPoint = new Point(0, 1),
                 EndPoint = new Point(0, 0)
             };
-            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0x10, 0xB9, 0x81), 0.0));
-            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0x06, 0xB6, 0xD4), 1.0));
+            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0x43, 0x38, 0xCA), 0.0));
+            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0x7C, 0x3A, 0xED), 0.4));
+            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0xC0, 0x84, 0xFC), 0.75));
+            gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0xF4, 0x3F, 0x5E), 1.0));
             _activeBarBrush = gradient;
 
             _timer = new DispatcherTimer
@@ -51,13 +70,44 @@ namespace YaziciCS.UI
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
         {
+            _recPulseStoryboard = TryFindResource("RecPulseStoryboard") as Storyboard;
+
+            CenterOnScreen();
+            BringToFront();
+
             AudioService.AudioLevelChanged += OnAudioLevelChanged;
+        }
+
+        public void CenterOnScreen()
+        {
+            var workArea = SystemParameters.WorkArea;
+            Left = workArea.Left + (workArea.Width - Width) / 2;
+            Top = workArea.Top + (workArea.Height - Height) / 2;
+        }
+
+        public void BringToFront()
+        {
+            try
+            {
+                var helper = new WindowInteropHelper(this);
+                if (helper.Handle != IntPtr.Zero)
+                {
+                    SetWindowPos(helper.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetForegroundWindow(helper.Handle);
+                }
+            }
+            catch { }
+
+            Activate();
+            Focus();
         }
 
         private void Window_Closed(object sender, EventArgs e)
         {
             AudioService.AudioLevelChanged -= OnAudioLevelChanged;
             _timer.Stop();
+            _recPulseStoryboard?.Stop();
+
             if (AudioService.IsRecording)
             {
                 AudioService.StopRecording();
@@ -113,10 +163,9 @@ namespace YaziciCS.UI
                 if (WaveformPanel.Children[i] is Border bar)
                 {
                     float weight = BarWeights[i];
-                    // Küçük rastgele canlılık varyasyonu
                     float jitter = 0.85f + (float)_rand.NextDouble() * 0.3f;
                     float targetHeight = 6f + (level * 36f * weight * jitter);
-                    if (targetHeight > 38f) targetHeight = 38f;
+                    if (targetHeight > 40f) targetHeight = 40f;
                     if (targetHeight < 6f) targetHeight = 6f;
 
                     bar.Height = targetHeight;
@@ -138,7 +187,7 @@ namespace YaziciCS.UI
             }
         }
 
-        private async void BtnStart_Click(object sender, RoutedEventArgs e)
+        public void StartRecording()
         {
             if (AudioService.IsRecording) return;
 
@@ -151,12 +200,19 @@ namespace YaziciCS.UI
             BtnStop.IsEnabled = true;
 
             TxtStatus.Text = "Kaydediliyor... Konuşun";
-            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)); // Canlı Kırmızı
+            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xF4, 0x3F, 0x5E)); // Neon Rose Kırmızı
+            try { _recPulseStoryboard?.Begin(); } catch { }
+
             ResultBorder.Visibility = Visibility.Collapsed;
-            Height = 300;
+            Height = 310;
 
             _tempFilePath = Path.Combine(Path.GetTempPath(), $"yazici_voice_{Guid.NewGuid():N}.wav");
-            _recordingTask = AudioService.RecordAudioAsync(_tempFilePath, 600); // 10 dakikaya kadar manuel kayıt
+            _recordingTask = AudioService.RecordAudioAsync(_tempFilePath, 600);
+        }
+
+        private void BtnStart_Click(object sender, RoutedEventArgs e)
+        {
+            StartRecording();
         }
 
         private async void BtnStop_Click(object sender, RoutedEventArgs e)
@@ -164,10 +220,11 @@ namespace YaziciCS.UI
             if (!AudioService.IsRecording && _recordingTask == null) return;
 
             _timer.Stop();
+            _recPulseStoryboard?.Stop();
             BtnStop.IsEnabled = false;
 
             TxtStatus.Text = "Metne Çevriliyor... (Lokal AI)";
-            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6)); // Mavi
+            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8)); // Camgöbeği Mavi
             ResetWaveformBars();
 
             // Kaydı durdur
@@ -208,18 +265,21 @@ namespace YaziciCS.UI
 
             if (!string.IsNullOrWhiteSpace(transcribed) &&
                 !transcribed.StartsWith("Hata") &&
+                !transcribed.StartsWith("API Hatası") &&
+                !transcribed.StartsWith("Bağlantı") &&
                 !transcribed.StartsWith("Ses algılanamadı") &&
-                !transcribed.StartsWith("Ses anlaşılamadı"))
+                !transcribed.StartsWith("Ses anlaşılamadı") &&
+                !transcribed.StartsWith("Lokal Ses Tanıma Hatası"))
             {
                 // Panoya otomatik kopyala
                 await TextService.SetClipboardTextAsync(transcribed);
 
                 TxtResult.Text = transcribed;
                 ResultBorder.Visibility = Visibility.Visible;
-                Height = 360;
+                Height = 370;
 
                 TxtStatus.Text = "Tamamlandı (Panoya Kopyalandı)";
-                StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)); // Yeşil
+                StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)); // Zümrüt Yeşil
                 ActionHandler.ShowNotification?.Invoke("Panoya Kopyalandı!", transcribed, "#2ecc71");
             }
             else

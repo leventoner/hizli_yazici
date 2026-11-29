@@ -4,14 +4,16 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using YaziciCS.Services;
 
 namespace YaziciCS.UI
 {
     public partial class TranslationResultWindow : Window
     {
-        private readonly string originalText;
-        private readonly string translatedText;
-        private readonly string langPair;
+        private string originalText;
+        private string translatedText;
+        private string langPair;
+        private DispatcherTimer? copyResetTimer;
 
         public TranslationResultWindow(string originalText, string translatedText, string langPair)
         {
@@ -27,11 +29,15 @@ namespace YaziciCS.UI
         /// </summary>
         public void UpdateContent(string originalText, string translatedText, string langPair)
         {
-            TxtResult.Text = translatedText ?? "";
-            TxtLang.Text = langPair ?? "Çeviri";
+            this.originalText = originalText ?? "";
+            this.translatedText = translatedText ?? "";
+            this.langPair = langPair ?? "Çeviri";
+
+            TxtResult.Text = this.translatedText;
+            TxtLang.Text = this.langPair;
 
             // Single word -> dictionary mode (automatic, no button needed)
-            if (!string.IsNullOrWhiteSpace(originalText) && !originalText.Trim().Contains(" "))
+            if (!string.IsNullOrWhiteSpace(this.originalText) && !this.originalText.Trim().Contains(" "))
             {
                 TxtTitle.Text = "📖 Sözlük & Anlam Analizi";
             }
@@ -41,12 +47,11 @@ namespace YaziciCS.UI
             }
 
             // Set badge color based on language
-            string lp = langPair ?? "";
-            if (lp.Contains("NL") || lp.Contains("Flamanca") || lp.Contains("Hollandaca"))
+            if (this.langPair.Contains("NL") || this.langPair.Contains("Flamanca") || this.langPair.Contains("Hollandaca"))
             {
                 LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#EA580C")); // Dutch Orange
             }
-            else if (lp.Contains("FR") || lp.Contains("Fransızca"))
+            else if (this.langPair.Contains("FR") || this.langPair.Contains("Fransızca"))
             {
                 LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#DC2626")); // French Red
             }
@@ -55,9 +60,10 @@ namespace YaziciCS.UI
                 LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2563EB")); // English Blue
             }
 
-            int charCount = (translatedText ?? "").Length;
-            int wordCount = Regex.Split((translatedText ?? "").Trim(), @"\s+").Length;
-            if (string.IsNullOrWhiteSpace(translatedText)) wordCount = 0;
+            int charCount = this.translatedText.Length;
+            int wordCount = string.IsNullOrWhiteSpace(this.translatedText)
+                ? 0
+                : Regex.Split(this.translatedText.Trim(), @"\s+").Length;
 
             TxtStats.Text = $"{charCount} karakter • {wordCount} kelime";
 
@@ -66,40 +72,7 @@ namespace YaziciCS.UI
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
         {
-            TxtResult.Text = translatedText;
-            TxtLang.Text = langPair;
-
-            // Check if single word for dictionary mode
-            if (!string.IsNullOrWhiteSpace(originalText) && !originalText.Trim().Contains(" "))
-            {
-                TxtTitle.Text = "📖 Sözlük & Anlam Analizi";
-            }
-            else
-            {
-                TxtTitle.Text = "Çeviri Sonucu";
-            }
-
-            // Set badge color based on language
-            if (langPair.Contains("NL") || langPair.Contains("Flamanca") || langPair.Contains("Hollandaca"))
-            {
-                LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#EA580C")); // Dutch Orange
-            }
-            else if (langPair.Contains("FR") || langPair.Contains("Fransızca"))
-            {
-                LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#DC2626")); // French Red
-            }
-            else
-            {
-                LangBadge.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2563EB")); // English Blue
-            }
-
-            int charCount = translatedText.Length;
-            int wordCount = Regex.Split(translatedText.Trim(), @"\s+").Length;
-            if (string.IsNullOrWhiteSpace(translatedText)) wordCount = 0;
-
-            TxtStats.Text = $"{charCount} karakter • {wordCount} kelime";
-
-            TxtResult.Focus();
+            UpdateContent(originalText, translatedText, langPair);
         }
 
         private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -114,20 +87,24 @@ namespace YaziciCS.UI
             }
         }
 
-        private void BtnCopy_Click(object sender, RoutedEventArgs e)
+        private async void BtnCopy_Click(object sender, RoutedEventArgs e)
         {
             try
             {
-                Clipboard.SetText(translatedText);
+                string textToCopy = TxtResult.Text;
+                if (string.IsNullOrEmpty(textToCopy)) return;
+
+                await TextService.SetClipboardTextAsync(textToCopy);
                 TxtCopyLabel.Text = "Kopyalandı! ✔";
 
-                var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-                timer.Tick += (s, args) =>
+                copyResetTimer?.Stop();
+                copyResetTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+                copyResetTimer.Tick += (s, args) =>
                 {
-                    timer.Stop();
+                    copyResetTimer.Stop();
                     TxtCopyLabel.Text = "Kopyala";
                 };
-                timer.Start();
+                copyResetTimer.Start();
             }
             catch (Exception ex)
             {

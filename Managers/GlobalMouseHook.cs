@@ -123,8 +123,14 @@ namespace YaziciCS.Managers
 
         public void Dispose()
         {
+            if (disposed) return;
             disposed = true;
-            UnhookWindowsHookEx(hookId);
+
+            IntPtr id = Interlocked.Exchange(ref hookId, IntPtr.Zero);
+            if (id != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(id);
+            }
 
             // Worker thread'i uyandır ve bitmesini bekle.
             // (SemaphoreSlim'i Dispose etmeden önce thread'in çıkması gerekir,

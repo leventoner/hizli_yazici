@@ -25,6 +25,8 @@ namespace YaziciCS.UI
                 TranslationProvider = SettingsManager.Current.TranslationProvider,
                 TranslationEmail = SettingsManager.Current.TranslationEmail,
                 SttProvider = SettingsManager.Current.SttProvider,
+                DictionarySourceLang = SettingsManager.Current.DictionarySourceLang,
+                DictionaryTargetLang = SettingsManager.Current.DictionaryTargetLang,
                 GeminiApiKey = SettingsManager.Current.GeminiApiKey
             };
 
@@ -34,6 +36,9 @@ namespace YaziciCS.UI
 
         private void BtnSave_Click(object sender, RoutedEventArgs e)
         {
+            Current.FloatingMenuDuration = System.Math.Clamp(Current.FloatingMenuDuration, 1, 60);
+            Current.Cooldown = System.Math.Clamp(Current.Cooldown, 0.15, 2.0);
+            Current.SttDuration = System.Math.Clamp(Current.SttDuration, 3, 600);
             SettingsManager.Current = Current;
             SettingsManager.Save();
             Close();

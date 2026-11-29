@@ -53,24 +53,29 @@ namespace YaziciCS.Services
 
             try
             {
-                recordedWithNAudio = await RecordWithNAudioAsync(tempFilePath, durationSeconds, token);
+                try
+                {
+                    recordedWithNAudio = await RecordWithNAudioAsync(tempFilePath, durationSeconds, token);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"NAudio recording failed, falling back to MCI: {ex.Message}");
+                }
+
+                if (!recordedWithNAudio)
+                {
+                    await RecordWithMciAsync(tempFilePath, durationSeconds, token);
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                Console.WriteLine($"NAudio recording failed, falling back to MCI: {ex.Message}");
+                lock (_recordLock)
+                {
+                    IsRecording = false;
+                }
+                AudioLevelChanged?.Invoke(0f);
             }
 
-            if (!recordedWithNAudio)
-            {
-                await RecordWithMciAsync(tempFilePath, durationSeconds, token);
-            }
-
-            lock (_recordLock)
-            {
-                IsRecording = false;
-            }
-
-            AudioLevelChanged?.Invoke(0f);
             return File.Exists(tempFilePath) && new FileInfo(tempFilePath).Length > 1000;
         }
 

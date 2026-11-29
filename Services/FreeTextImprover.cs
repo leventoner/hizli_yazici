@@ -42,7 +42,6 @@ namespace YaziciCS.Services
             {"kıravat", "kravat"},
             {"süpriz", "sürpriz"},
             {"egsoz", "egzoz"},
-            {"egzoz", "egzoz"},
             {"döküman", "doküman"},
             {"şöför", "şoför"},
             {"sofor", "şoför"},
@@ -78,15 +77,22 @@ namespace YaziciCS.Services
         };
 
         private static readonly Regex CompositeWordRegex;
-        private static readonly Regex MultipleSpacesRegex = new Regex(@"\s+", RegexOptions.Compiled);
-        private static readonly Regex SpacingBeforePunctRegex = new Regex(@"\s+([,.:;!?])", RegexOptions.Compiled);
-        private static readonly Regex SpacingAfterPunctRegex = new Regex(@"([,.:;!?])([^\s0-9,.:;!?])", RegexOptions.Compiled);
+        private static readonly Regex ProtectedTokenRegex = new Regex(
+            @"(?:https?://\S+|www\.\S+|\b[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex MultipleHorizontalSpacesRegex = new Regex(@"[ \t]+", RegexOptions.Compiled);
+        private static readonly Regex TrailingSpacesPerLineRegex = new Regex(@"[ \t]+(\r?\n)", RegexOptions.Compiled);
+        private static readonly Regex LeadingSpacesPerLineRegex = new Regex(@"(\r?\n)[ \t]+", RegexOptions.Compiled);
+        private static readonly Regex SpacingBeforePunctRegex = new Regex(@"[ \t]+([,.:;!?])", RegexOptions.Compiled);
+        private static readonly Regex SpacingAfterPunctRegex = new Regex(@"([,.:;!?])([^\s0-9,.:;!?\""'\)\]\}/\\])", RegexOptions.Compiled);
 
         static FreeTextImprover()
         {
             var keys = new List<string>(WordReplacements.Keys);
             keys.Sort((a, b) => b.Length.CompareTo(a.Length)); // En uzun tamlamalar önce gelsin
-            string pattern = @"\b(" + string.Join("|", keys) + @")\b";
+            var escaped = new List<string>(keys.Count);
+            foreach (var k in keys) escaped.Add(Regex.Escape(k));
+            string pattern = @"\b(" + string.Join("|", escaped) + @")\b";
             CompositeWordRegex = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
         }
 
@@ -94,8 +100,17 @@ namespace YaziciCS.Services
         {
             if (string.IsNullOrWhiteSpace(input)) return input;
 
+            // URL ve e-posta adreslerini koru (Deasciify ve noktalama düzeni bunları bozmasın)
+            var protectedTokens = new List<string>();
+            string res = ProtectedTokenRegex.Replace(input, m =>
+            {
+                int idx = protectedTokens.Count;
+                protectedTokens.Add(m.Value);
+                return $"\uE000{idx}\uE001";
+            });
+
             // 1. Deasciify (0-allocation in-place buffer ile, harf büyüklüklerini birebir korur)
-            string res = Deasciifier.Deasciify(input);
+            res = Deasciifier.Deasciify(res);
 
             // 2. Tek geçişte tüm yazım hatalarını ve kelimeleri düzelt (Harf büyüklüğünü koruyarak)
             res = CompositeWordRegex.Replace(res, match =>
@@ -107,10 +122,21 @@ namespace YaziciCS.Services
                 return match.Value;
             });
 
-            // 3. Noktalama işaretleri aralık düzeni
-            res = MultipleSpacesRegex.Replace(res, " ");
+            // 3. Noktalama işaretleri ve yatay boşluk düzeni (satır sonları korunur)
+            res = MultipleHorizontalSpacesRegex.Replace(res, " ");
+            res = TrailingSpacesPerLineRegex.Replace(res, "$1");
+            res = LeadingSpacesPerLineRegex.Replace(res, "$1");
             res = SpacingBeforePunctRegex.Replace(res, "$1");
             res = SpacingAfterPunctRegex.Replace(res, "$1 $2");
+
+            // Korunan URL ve e-postaları geri yerleştir
+            if (protectedTokens.Count > 0)
+            {
+                for (int i = 0; i < protectedTokens.Count; i++)
+                {
+                    res = res.Replace($"\uE000{i}\uE001", protectedTokens[i]);
+                }
+            }
 
             return res.Trim();
         }

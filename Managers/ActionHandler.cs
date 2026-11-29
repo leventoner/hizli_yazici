@@ -12,30 +12,17 @@ namespace YaziciCS.Managers
         public static Action<string, string, string>? ShowTranslationResult { get; set; }
         public static Action? OpenVoiceRecordingUI { get; set; }
 
-        private static async Task SimulateCtrlC()
-        {
-            // Wait for menu to hide and focus to return to the original window
-            await Task.Delay(250);
-
-            // Ortak ve doğrulanmış SendInput uygulaması kullanılır.
-            SelectionManager.SimulateCtrlC();
-
-            await Task.Delay(500);
-        }
-
         /// <summary>
         /// İşlenecek metni belirler.
         /// - sourceText verildiyse (fare ile seçim) doğrudan o kullanılır, pano okunmaz.
-        /// - sourceText yoksa pano okunur (Ctrl+C kısayolu gibi durumlar).
+        /// - sourceText yoksa pano okunur (çift Ctrl+C kısayolu gibi durumlar).
         /// </summary>
-        private static async Task<string?> ResolveSourceTextAsync(bool triggerCopy, string? sourceText)
+        private static async Task<string?> ResolveSourceTextAsync(string? sourceText)
         {
             if (!string.IsNullOrWhiteSpace(sourceText))
             {
                 return sourceText;
             }
-
-            if (triggerCopy) await SimulateCtrlC();
 
             return await TextService.GetClipboardTextAsync();
         }
@@ -44,7 +31,7 @@ namespace YaziciCS.Managers
         {
             if (!SettingsManager.Current.EnableCharacterFix) return;
 
-            string text = await ResolveSourceTextAsync(triggerCopy, sourceText) ?? "";
+            string text = await ResolveSourceTextAsync(sourceText) ?? "";
             if (string.IsNullOrWhiteSpace(text))
             {
                 ShowNotification?.Invoke("Hata", "Lütfen metni seçin ve tekrar deneyin.", "#e74c3c");
@@ -66,15 +53,19 @@ namespace YaziciCS.Managers
 
         public static async Task HandleImproveClipboardAsync(bool triggerCopy = false, string? sourceText = null)
         {
-            string text = await ResolveSourceTextAsync(triggerCopy, sourceText) ?? "";
+            if (!SettingsManager.Current.EnableAiImprove && !SettingsManager.Current.EnableCharacterFix) return;
+
+            string text = await ResolveSourceTextAsync(sourceText) ?? "";
             if (string.IsNullOrWhiteSpace(text))
             {
                 ShowNotification?.Invoke("Hata", "Lütfen metni seçin ve tekrar deneyin.", "#e74c3c");
                 return;
             }
 
-            // Tamamen yerel, ücretsiz ve anlık kural motoruyla iyileştir
-            string improved = FreeTextImprover.Improve(text);
+            // Ayara göre tam iyileştirme veya yalnızca karakter düzeltme uygula
+            string improved = SettingsManager.Current.EnableAiImprove
+                ? FreeTextImprover.Improve(text)
+                : Deasciifier.Deasciify(text);
 
             if (text.Trim() != improved.Trim())
             {
@@ -98,7 +89,7 @@ namespace YaziciCS.Managers
 
         public static async Task HandleTranslateClipboardAsync(bool triggerCopy = false, string? sourceText = null)
         {
-            string text = await ResolveSourceTextAsync(triggerCopy, sourceText) ?? "";
+            string text = await ResolveSourceTextAsync(sourceText) ?? "";
             if (string.IsNullOrWhiteSpace(text))
             {
                 ShowNotification?.Invoke("Hata", "Lütfen metni seçin ve tekrar deneyin.", "#e74c3c");
@@ -129,7 +120,7 @@ namespace YaziciCS.Managers
 
         public static async Task HandleTranslateFrenchClipboardAsync(bool triggerCopy = false, string? sourceText = null)
         {
-            string text = await ResolveSourceTextAsync(triggerCopy, sourceText) ?? "";
+            string text = await ResolveSourceTextAsync(sourceText) ?? "";
             if (string.IsNullOrWhiteSpace(text))
             {
                 ShowNotification?.Invoke("Hata", "Lütfen metni seçin ve tekrar deneyin.", "#e74c3c");
@@ -160,7 +151,7 @@ namespace YaziciCS.Managers
 
         public static async Task HandleTranslateDutchClipboardAsync(bool triggerCopy = false, string? sourceText = null)
         {
-            string text = await ResolveSourceTextAsync(triggerCopy, sourceText) ?? "";
+            string text = await ResolveSourceTextAsync(sourceText) ?? "";
             if (string.IsNullOrWhiteSpace(text))
             {
                 ShowNotification?.Invoke("Hata", "Lütfen metni seçin ve tekrar deneyin.", "#e74c3c");

@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Threading;
 using System.Windows;
 using System.Windows.Forms;
 using YaziciCS.Managers;
@@ -11,6 +12,12 @@ namespace YaziciCS
 {
     public partial class App : Application
     {
+        private const string SingleInstanceMutexName = "Local\\HizliYazici_SingleInstance_Mutex";
+        private const string ExitPreviousEventName = "Local\\HizliYazici_ExitPrevious_Event";
+
+        private Mutex? singleInstanceMutex;
+        private EventWaitHandle? exitPreviousEvent;
+        private CancellationTokenSource? exitListenerCts;
         private NotifyIcon? notifyIcon;
         private FloatingMenu? floatingMenu;
         private SettingsWindow? settingsWindow;
@@ -21,6 +28,14 @@ namespace YaziciCS
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+
+            if (!AcquireSingleInstanceLock())
+            {
+                Shutdown();
+                return;
+            }
+
+            StartExitSignalListener();
 
             CrashLogger.Initialize();
             SettingsManager.Load();
@@ -70,13 +85,89 @@ namespace YaziciCS
 
             // System Tray
             SetupSystemTray();
+
+            // Kullanıcıya uygulamanın arka planda hazır olduğunu bildiren kısa bildirim
+            ActionHandler.ShowNotification?.Invoke(
+                SettingsManager.Current.ProgramName,
+                "Arka planda hazır (Sistem tepsisinde aktif).",
+                SettingsManager.Current.ColorTheme);
+        }
+
+        private bool AcquireSingleInstanceLock()
+        {
+            singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
+            if (createdNew)
+            {
+                return true;
+            }
+
+            // Eski bir örnek zaten arka planda çalışıyorsa (örn. önceki dotnet run),
+            // sessizce kapanmak yerine eski örneğe düzgün çıkış sinyali gönder ve devral.
+            try
+            {
+                if (EventWaitHandle.TryOpenExisting(ExitPreviousEventName, out var existingEvent))
+                {
+                    using (existingEvent)
+                    {
+                        existingEvent.Set();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (singleInstanceMutex.WaitOne(TimeSpan.FromSeconds(2.5)))
+                {
+                    return true;
+                }
+            }
+            catch (AbandonedMutexException)
+            {
+                return true;
+            }
+            catch { }
+
+            singleInstanceMutex.Dispose();
+            singleInstanceMutex = null;
+            return false;
+        }
+
+        private void StartExitSignalListener()
+        {
+            try
+            {
+                exitListenerCts = new CancellationTokenSource();
+                exitPreviousEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ExitPreviousEventName);
+                var token = exitListenerCts.Token;
+                var waitHandles = new WaitHandle[] { exitPreviousEvent, token.WaitHandle };
+
+                var listenerThread = new Thread(() =>
+                {
+                    try
+                    {
+                        int idx = WaitHandle.WaitAny(waitHandles);
+                        if (idx == 0 && !token.IsCancellationRequested)
+                        {
+                            Dispatcher.BeginInvoke(() => ExitApplication());
+                        }
+                    }
+                    catch { }
+                })
+                {
+                    IsBackground = true,
+                    Name = "SingleInstanceExitListener"
+                };
+                listenerThread.Start();
+            }
+            catch { }
         }
 
         private void SetupSystemTray()
         {
             notifyIcon = new NotifyIcon();
             notifyIcon.Icon = GetAppIcon();
-            notifyIcon.Text = SettingsManager.Current.ProgramName;
+            notifyIcon.Text = TruncateTrayText(SettingsManager.Current.ProgramName);
             notifyIcon.Visible = true;
 
             var contextMenu = new ContextMenuStrip();
@@ -134,15 +225,32 @@ namespace YaziciCS
             return SystemIcons.Application;
         }
 
+        private static string TruncateTrayText(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return "Yazıcı";
+            return text.Length <= 63 ? text : text.Substring(0, 63);
+        }
+
         private void OpenSettings()
         {
             if (settingsWindow == null || !settingsWindow.IsLoaded)
             {
                 settingsWindow = new SettingsWindow();
+                settingsWindow.Closed += (s, e) =>
+                {
+                    settingsWindow = null;
+                    if (notifyIcon != null)
+                    {
+                        notifyIcon.Text = TruncateTrayText(SettingsManager.Current.ProgramName);
+                    }
+                    floatingMenu?.UpdateTheme();
+                };
                 settingsWindow.Show();
             }
             else
             {
+                if (settingsWindow.WindowState == WindowState.Minimized)
+                    settingsWindow.WindowState = WindowState.Normal;
                 settingsWindow.Activate();
             }
         }
@@ -182,6 +290,9 @@ namespace YaziciCS
                         voiceRecordingWindow.WindowState = WindowState.Normal;
                     voiceRecordingWindow.Activate();
                 }
+
+                voiceRecordingWindow.CenterOnScreen();
+                voiceRecordingWindow.BringToFront();
             });
         }
 
@@ -195,7 +306,22 @@ namespace YaziciCS
 
         protected override void OnExit(ExitEventArgs e)
         {
+            try { exitListenerCts?.Cancel(); } catch { }
+            try { exitListenerCts?.Dispose(); } catch { }
+            exitListenerCts = null;
+
+            try { exitPreviousEvent?.Dispose(); } catch { }
+            exitPreviousEvent = null;
+
+            SelectionManager.Shutdown();
+            GlobalHotkeyManager.Shutdown();
             notifyIcon?.Dispose();
+            if (singleInstanceMutex != null)
+            {
+                try { singleInstanceMutex.ReleaseMutex(); } catch { }
+                singleInstanceMutex.Dispose();
+                singleInstanceMutex = null;
+            }
             base.OnExit(e);
         }
     }

@@ -67,7 +67,11 @@ namespace YaziciCS.Managers
 
         public void Dispose()
         {
-            UnhookWindowsHookEx(hookId);
+            IntPtr id = System.Threading.Interlocked.Exchange(ref hookId, IntPtr.Zero);
+            if (id != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(id);
+            }
         }
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]

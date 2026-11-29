@@ -24,9 +24,12 @@ namespace YaziciCS.Services
         private static extern IntPtr GetClipboardData(uint uFormat);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
-        private static extern bool EmptyClipboard();
+        private static extern bool IsClipboardFormatAvailable(uint format);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool EmptyClipboard();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
@@ -38,27 +41,55 @@ namespace YaziciCS.Services
         [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
         private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
         private const uint CF_UNICODETEXT = 13;
+        private const uint GMEM_MOVEABLE = 0x0002;
         private static readonly int[] ClipboardBackoffMs = { 2, 5, 10, 15, 25, 35, 50, 50, 50, 50 };
+
+        public static bool HasClipboardText()
+        {
+            return IsClipboardFormatAvailable(CF_UNICODETEXT);
+        }
 
         public static async Task<string> GetClipboardTextAsync()
         {
+            if (!IsClipboardFormatAvailable(CF_UNICODETEXT))
+            {
+                return "";
+            }
+
             for (int i = 0; i < ClipboardBackoffMs.Length; i++)
             {
                 if (OpenClipboard(IntPtr.Zero))
                 {
                     try
                     {
-                        IntPtr hGlobal = GetClipboardData(CF_UNICODETEXT);
-                        if (hGlobal != IntPtr.Zero)
+                        if (!IsClipboardFormatAvailable(CF_UNICODETEXT))
                         {
-                            IntPtr lpstr = GlobalLock(hGlobal);
-                            if (lpstr != IntPtr.Zero)
-                            {
-                                string? text = System.Runtime.InteropServices.Marshal.PtrToStringUni(lpstr);
-                                GlobalUnlock(hGlobal);
-                                return text ?? "";
-                            }
+                            return "";
+                        }
+
+                        IntPtr hGlobal = GetClipboardData(CF_UNICODETEXT);
+                        if (hGlobal == IntPtr.Zero)
+                        {
+                            return "";
+                        }
+
+                        IntPtr lpstr = GlobalLock(hGlobal);
+                        if (lpstr == IntPtr.Zero)
+                        {
+                            return "";
+                        }
+
+                        try
+                        {
+                            return System.Runtime.InteropServices.Marshal.PtrToStringUni(lpstr) ?? "";
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hGlobal);
                         }
                     }
                     finally { CloseClipboard(); }
@@ -100,8 +131,39 @@ namespace YaziciCS.Services
                     try
                     {
                         EmptyClipboard();
-                        IntPtr hGlobal = System.Runtime.InteropServices.Marshal.StringToHGlobalUni(text);
-                        SetClipboardData(CF_UNICODETEXT, hGlobal);
+
+                        // Win32 SetClipboardData bellek bloğunun GMEM_MOVEABLE olmasını şart koşar.
+                        int byteCount = (text.Length + 1) * sizeof(char);
+                        IntPtr hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)byteCount);
+                        if (hGlobal == IntPtr.Zero)
+                        {
+                            return;
+                        }
+
+                        IntPtr targetPtr = GlobalLock(hGlobal);
+                        if (targetPtr == IntPtr.Zero)
+                        {
+                            GlobalFree(hGlobal);
+                            return;
+                        }
+
+                        try
+                        {
+                            char[] chars = text.ToCharArray();
+                            System.Runtime.InteropServices.Marshal.Copy(chars, 0, targetPtr, chars.Length);
+                            System.Runtime.InteropServices.Marshal.WriteInt16(targetPtr, chars.Length * sizeof(char), 0);
+                        }
+                        finally
+                        {
+                            GlobalUnlock(hGlobal);
+                        }
+
+                        IntPtr result = SetClipboardData(CF_UNICODETEXT, hGlobal);
+                        if (result == IntPtr.Zero)
+                        {
+                            // SetClipboardData başarısız olduysa bellek sahipliği hâlâ bizde; sızıntıyı önle.
+                            GlobalFree(hGlobal);
+                        }
                         return;
                     }
                     finally { CloseClipboard(); }
