@@ -11,6 +11,8 @@ namespace YaziciCS.Managers
         public static Action<string, string, string>? ShowNotification { get; set; }
         public static Action<string, string, string>? ShowTranslationResult { get; set; }
         public static Action? OpenVoiceRecordingUI { get; set; }
+        public static Action<string?, string?, string?>? OpenDictionaryUI { get; set; }
+        public static Action<string?, string?, string?>? OpenTextTranslateUI { get; set; }
 
         /// <summary>
         /// İşlenecek metni belirler.
@@ -180,6 +182,47 @@ namespace YaziciCS.Managers
             }
         }
 
+        public static async Task HandleLookupDictionaryAsync(string? sourceText = null)
+        {
+            string text = (await ResolveSourceTextAsync(sourceText) ?? "").Trim();
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                OpenDictionaryUI?.Invoke(null, null, null);
+                return;
+            }
+
+            // Çevreleyen noktalama işaretlerini temizle
+            string cleaned = text.Trim(' ', '\t', '\r', '\n', '"', '\'', '«', '»', '“', '”', '‘', '’', '(', ')', '[', ']', '{', '}', '.', ',', ';', ':', '!', '?');
+            if (string.IsNullOrWhiteSpace(cleaned)) cleaned = text;
+
+            // Akıllı dil yönü tespiti
+            string sourceLang;
+            string targetLang;
+            if (FreeTranslationService.LooksTurkish(cleaned))
+            {
+                sourceLang = "tr";
+                string savedTarget = (SettingsManager.Current.DictionaryTargetLang ?? "en").ToLowerInvariant();
+                targetLang = savedTarget.Equals("tr", StringComparison.OrdinalIgnoreCase) ? "en" : savedTarget;
+            }
+            else if (FreeTranslationService.LooksFrench(cleaned))
+            {
+                sourceLang = "fr";
+                targetLang = "tr";
+            }
+            else if (FreeTranslationService.LooksDutch(cleaned))
+            {
+                sourceLang = "nl";
+                targetLang = "tr";
+            }
+            else
+            {
+                sourceLang = "en";
+                targetLang = "tr";
+            }
+
+            OpenDictionaryUI?.Invoke(cleaned, sourceLang, targetLang);
+        }
+
         public static async Task HandleSpeechToTextAsync()
         {
             try 
@@ -219,17 +262,14 @@ namespace YaziciCS.Managers
                     return;
                 }
 
-                ShowNotification?.Invoke("İşleniyor...", "Ses metne çevriliyor (Lokal Whisper)...", "#e67e22");
+                string sttEngineLabel = (SettingsManager.Current.SttProvider ?? "local").Equals("gemini", StringComparison.OrdinalIgnoreCase)
+                    ? "Gemini AI"
+                    : "Lokal Whisper";
+                ShowNotification?.Invoke("İşleniyor...", $"Ses metne çevriliyor ({sttEngineLabel})...", "#e67e22");
 
                 string transcribed = await AudioService.TranscribeAudioAsync(tempFile);
 
-                if (!string.IsNullOrEmpty(transcribed) && 
-                    !transcribed.StartsWith("Hata") && 
-                    !transcribed.StartsWith("API Hatası") && 
-                    !transcribed.StartsWith("Bağlantı") && 
-                    !transcribed.StartsWith("Ses algılanamadı") &&
-                    !transcribed.StartsWith("Ses anlaşılamadı") &&
-                    !transcribed.StartsWith("Lokal Ses Tanıma Hatası"))
+                if (!AudioService.IsTranscriptionError(transcribed))
                 {
                     await TextService.SetClipboardTextAsync(transcribed);
                     ShowNotification?.Invoke("Panoya Kopyalandı!", transcribed, "#2ecc71");

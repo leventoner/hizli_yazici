@@ -5,7 +5,7 @@
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="True" ShowActivated="True"
         WindowStartupLocation="CenterScreen"
-        MouseLeftButtonDown="Window_MouseDown" Loaded="Window_Loaded" Closed="Window_Closed">
+        MouseLeftButtonDown="Window_MouseDown" Loaded="Window_Loaded" Closed="Window_Closed" KeyDown="Window_KeyDown">
 
     <Window.Resources>
         <!-- Start Button Style (Ultra Modern Zümrüt Kapsül) -->
@@ -94,6 +94,32 @@
             </Setter>
         </Style>
 
+        <!-- Compact Language Pill Style -->
+        <Style x:Key="LangPillButtonStyle" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Margin" Value="2.5,0"/>
+            <Setter Property="Padding" Value="9,3"/>
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="Background" Value="#1E293B"/>
+            <Setter Property="Foreground" Value="#94A3B8"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="pill" Background="{TemplateBinding Background}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="pill" Property="Opacity" Value="0.88"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <!-- Pulsing REC Glow Storyboard -->
         <Storyboard x:Key="RecPulseStoryboard" RepeatBehavior="Forever" AutoReverse="True">
             <DoubleAnimation Storyboard.TargetName="RecGlow" Storyboard.TargetProperty="Opacity"
@@ -118,7 +144,7 @@
             </LinearGradientBrush>
         </Border.Background>
         <Border.Effect>
-            <DropShadowEffect BlurRadius="32" ShadowDepth="4" Opacity="0.55" Color="#4338CA"/>
+            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.45" Color="#4338CA" RenderingBias="Performance"/>
         </Border.Effect>
 
         <Grid>
@@ -153,8 +179,8 @@
                         <TextBlock Text="🎙️" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <TextBlock Text="Sesle Yazıcı" FontSize="14.5" FontWeight="Bold" Foreground="#F8FAFC" VerticalAlignment="Center"/>
-                    <Border Background="#1E1B4B" BorderBrush="#3730A3" BorderThickness="1" CornerRadius="6" Padding="6,2" Margin="9,0,0,0" VerticalAlignment="Center">
-                        <TextBlock Text="Lokal AI" FontSize="10" FontWeight="Bold" Foreground="#818CF8"/>
+                    <Border x:Name="ProviderBadge" Background="#1E293B" BorderBrush="#475569" BorderThickness="1" CornerRadius="6" Padding="6,2" Margin="9,0,0,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="TxtProviderBadge" Text="Lokal Whisper" FontSize="10" FontWeight="Bold" Foreground="#94A3B8"/>
                     </Border>
                 </StackPanel>
 
@@ -176,9 +202,18 @@
                 </Button>
             </Grid>
 
-            <!-- 2. Orta Alan: Frekans Spektrumu, Zaman Sayacı & Başlat/Durdur Butonları -->
-            <StackPanel Grid.Row="1" Margin="20,12,20,8" VerticalAlignment="Center" HorizontalAlignment="Center">
-                
+            <!-- 2. Orta Alan: Dil Seçici, Frekans Spektrumu, Zaman Sayacı & Başlat/Durdur Butonları -->
+            <StackPanel Grid.Row="1" Margin="20,10,20,8" VerticalAlignment="Center" HorizontalAlignment="Center">
+
+                <!-- Hızlı Konuşma Dili Seçici -->
+                <StackPanel x:Name="LangSelectorPanel" Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,10">
+                    <Button x:Name="BtnLangTr" Style="{StaticResource LangPillButtonStyle}" Content="TR" Tag="tr" Click="BtnLang_Click"/>
+                    <Button x:Name="BtnLangAuto" Style="{StaticResource LangPillButtonStyle}" Content="Oto" Tag="auto" Click="BtnLang_Click"/>
+                    <Button x:Name="BtnLangEn" Style="{StaticResource LangPillButtonStyle}" Content="EN" Tag="en" Click="BtnLang_Click"/>
+                    <Button x:Name="BtnLangFr" Style="{StaticResource LangPillButtonStyle}" Content="FR" Tag="fr" Click="BtnLang_Click"/>
+                    <Button x:Name="BtnLangNl" Style="{StaticResource LangPillButtonStyle}" Content="NL" Tag="nl" Click="BtnLang_Click"/>
+                </StackPanel>
+
                 <!-- Durum ve Sayaç -->
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,8">
                     <Grid Width="10" Height="10" Margin="0,0,7,0" VerticalAlignment="Center">
@@ -186,7 +221,8 @@
                         <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Grid>
                     <TextBlock x:Name="TxtStatus" Text="Kayıt için 'Kaydı Başlat' düğmesine basın" 
-                               FontSize="12" Foreground="#94A3B8" FontWeight="Medium" VerticalAlignment="Center"/>
+                               FontSize="12" Foreground="#94A3B8" FontWeight="Medium" VerticalAlignment="Center"
+                               TextWrapping="Wrap" MaxWidth="315" TextAlignment="Center"/>
                 </StackPanel>
 
                 <!-- Dijital Monospace Sayaç -->
@@ -249,9 +285,14 @@
                             <TextBlock Text="✓" Foreground="#10B981" FontWeight="Bold" Margin="0,0,6,0"/>
                             <TextBlock Text="Metne Çevrildi (Panoya Kopyalandı)" FontSize="11" FontWeight="SemiBold" Foreground="#10B981"/>
                         </StackPanel>
-                        <Button HorizontalAlignment="Right" Click="BtnCopy_Click" Background="Transparent" BorderThickness="0" Cursor="Hand">
-                            <TextBlock Text="📋 Tekrar Kopyala" FontSize="11" Foreground="#38BDF8"/>
-                        </Button>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Click="BtnTranslateVoice_Click" Background="Transparent" BorderThickness="0" Cursor="Hand" Margin="0,0,10,0" ToolTip="Metin Çeviri penceresinde çevir">
+                                <TextBlock Text="🌐 Çevir" FontSize="11" Foreground="#A78BFA"/>
+                            </Button>
+                            <Button Click="BtnCopy_Click" Background="Transparent" BorderThickness="0" Cursor="Hand">
+                                <TextBlock Text="📋 Kopyala" FontSize="11" Foreground="#38BDF8"/>
+                            </Button>
+                        </StackPanel>
                     </Grid>
                     <TextBox x:Name="TxtResult" Text="" TextWrapping="Wrap" MaxHeight="72" IsReadOnly="True"
                              Background="Transparent" BorderThickness="0" Foreground="#F8FAFC" FontSize="12.5"
@@ -261,7 +302,7 @@
 
             <!-- 4. Alt Bilgi İpucu -->
             <Grid Grid.Row="3" Margin="18,0,18,12">
-                <TextBlock Text="Durdurulduğunda konuşmanız otomatik metne çevrilip panonuza aktarılır." 
+                <TextBlock Text="Space: Başlat / Durdur  •  ESC: Kapat  •  Otomatik panoya kopyalanır" 
                            FontSize="10.5" Foreground="#475569" HorizontalAlignment="Center"/>
             </Grid>
         </Grid>

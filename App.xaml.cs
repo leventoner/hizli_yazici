@@ -23,6 +23,7 @@ namespace YaziciCS
         private SettingsWindow? settingsWindow;
         private TranslationResultWindow? translationResultWindow;
         private DictionaryWindow? dictionaryWindow;
+        private TextTranslateWindow? textTranslateWindow;
         private VoiceRecordingWindow? voiceRecordingWindow;
 
         protected override void OnStartup(StartupEventArgs e)
@@ -40,8 +41,10 @@ namespace YaziciCS
             CrashLogger.Initialize();
             SettingsManager.Load();
 
-            // Setup Voice Recording UI handler
+            // Setup Voice Recording, Dictionary & Text Translate UI handlers
             ActionHandler.OpenVoiceRecordingUI = () => OpenVoiceRecording();
+            ActionHandler.OpenDictionaryUI = (word, src, trg) => OpenDictionary(word, src, trg);
+            ActionHandler.OpenTextTranslateUI = (text, src, trg) => OpenTextTranslate(text, src, trg);
 
             // Setup Notification handler
             ActionHandler.ShowNotification = (title, msg, color) =>
@@ -171,7 +174,8 @@ namespace YaziciCS
             notifyIcon.Visible = true;
 
             var contextMenu = new ContextMenuStrip();
-            contextMenu.Items.Add("📖 Sözlük & Çeviri", null, (s, e) => OpenDictionary());
+            contextMenu.Items.Add("🌐 Metin Çeviri", null, (s, e) => OpenTextTranslate());
+            contextMenu.Items.Add("📖 Sözlük & Anlam Arama", null, (s, e) => OpenDictionary());
             contextMenu.Items.Add("🎙️ Sesle Yaz (Ctrl+Shift+Y)", null, (s, e) => OpenVoiceRecording());
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add("⚙️ Ayarlar", null, (s, e) => OpenSettings());
@@ -179,7 +183,26 @@ namespace YaziciCS
             contextMenu.Items.Add("❌ Çıkış", null, (s, e) => ExitApplication());
 
             notifyIcon.ContextMenuStrip = contextMenu;
-            notifyIcon.DoubleClick += (s, e) => OpenSettings();
+            notifyIcon.DoubleClick += (s, e) => ShowTrayContextMenu();
+        }
+
+        private void ShowTrayContextMenu()
+        {
+            if (notifyIcon == null) return;
+            try
+            {
+                var showMethod = typeof(NotifyIcon).GetMethod(
+                    "ShowContextMenu",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (showMethod != null)
+                {
+                    showMethod.Invoke(notifyIcon, null);
+                    return;
+                }
+            }
+            catch { }
+
+            notifyIcon.ContextMenuStrip?.Show(System.Windows.Forms.Cursor.Position);
         }
 
         private Icon GetAppIcon()
@@ -255,7 +278,7 @@ namespace YaziciCS
             }
         }
 
-        public void OpenDictionary()
+        public void OpenDictionary(string? initialWord = null, string? sourceLang = null, string? targetLang = null)
         {
             Dispatcher.Invoke(() =>
             {
@@ -263,13 +286,70 @@ namespace YaziciCS
                 {
                     dictionaryWindow = new DictionaryWindow();
                     dictionaryWindow.Closed += (s, e) => dictionaryWindow = null;
+
+                    if (!string.IsNullOrWhiteSpace(initialWord))
+                    {
+                        var win = dictionaryWindow;
+                        RoutedEventHandler? onLoaded = null;
+                        onLoaded = (s, e) =>
+                        {
+                            win.Loaded -= onLoaded;
+                            win.SearchWord(initialWord, sourceLang, targetLang);
+                        };
+                        win.Loaded += onLoaded;
+                    }
+
                     dictionaryWindow.Show();
+                    dictionaryWindow.Activate();
                 }
                 else
                 {
                     if (dictionaryWindow.WindowState == WindowState.Minimized)
                         dictionaryWindow.WindowState = WindowState.Normal;
                     dictionaryWindow.Activate();
+
+                    if (!string.IsNullOrWhiteSpace(initialWord))
+                    {
+                        dictionaryWindow.SearchWord(initialWord, sourceLang, targetLang);
+                    }
+                }
+            });
+        }
+
+        public void OpenTextTranslate(string? initialText = null, string? sourceLang = null, string? targetLang = null)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (textTranslateWindow == null || !textTranslateWindow.IsLoaded)
+                {
+                    textTranslateWindow = new TextTranslateWindow();
+                    textTranslateWindow.Closed += (s, e) => textTranslateWindow = null;
+
+                    if (!string.IsNullOrWhiteSpace(initialText))
+                    {
+                        var win = textTranslateWindow;
+                        RoutedEventHandler? onLoaded = null;
+                        onLoaded = (s, e) =>
+                        {
+                            win.Loaded -= onLoaded;
+                            win.OpenWithText(initialText, sourceLang, targetLang, autoTranslate: true);
+                        };
+                        win.Loaded += onLoaded;
+                    }
+
+                    textTranslateWindow.Show();
+                    textTranslateWindow.Activate();
+                }
+                else
+                {
+                    if (textTranslateWindow.WindowState == WindowState.Minimized)
+                        textTranslateWindow.WindowState = WindowState.Normal;
+                    textTranslateWindow.Activate();
+
+                    if (!string.IsNullOrWhiteSpace(initialText))
+                    {
+                        textTranslateWindow.OpenWithText(initialText, sourceLang, targetLang, autoTranslate: true);
+                    }
                 }
             });
         }

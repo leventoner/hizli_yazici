@@ -47,30 +47,119 @@ namespace YaziciCS.Services
         public static Task<string> TranslateFrenchAsync(string text) => TranslateAsync(text, "fr");
         public static Task<string> TranslateDutchAsync(string text) => TranslateAsync(text, "nl");
 
+        public sealed class DirectTranslationResult
+        {
+            public bool IsSuccess { get; init; }
+            public string TranslatedText { get; init; } = "";
+            public string? DetectedSourceLanguage { get; init; }
+            public string? ErrorMessage { get; init; }
+        }
+
+        private const int GoogleMaxChunkBytes = 1000;
+
         /// <summary>
         /// Belirtilen kaynak ve hedef diller arasında doğrudan sözlük/çeviri yapar.
-        /// Desteklenen diller: tr, en, fr, nl
+        /// Kaynak dil "auto" olabilir; çok satırlı ve uzun metinleri paragraf yapısını koruyarak çevirir.
         /// </summary>
         public static async Task<string> TranslateDirectAsync(string text, string sourceLang, string targetLang)
         {
-            if (string.IsNullOrWhiteSpace(text)) return "";
+            var result = await TranslateDirectDetailedAsync(text, sourceLang, targetLang);
+            return result.IsSuccess ? result.TranslatedText : (result.ErrorMessage ?? "Sonuç bulunamadı.");
+        }
 
-            sourceLang = string.IsNullOrWhiteSpace(sourceLang) ? "tr" : sourceLang.ToLowerInvariant();
+        /// <summary>
+        /// Çok satırlı ve uzun metinleri paragraf yapısını koruyarak doğrudan çevirir
+        /// ve varsa algılanan kaynak dili de döndürür.
+        /// </summary>
+        public static async Task<DirectTranslationResult> TranslateDirectDetailedAsync(string text, string sourceLang, string targetLang)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return new DirectTranslationResult { IsSuccess = true, TranslatedText = "" };
+            }
+
+            sourceLang = string.IsNullOrWhiteSpace(sourceLang) ? "auto" : sourceLang.ToLowerInvariant();
             targetLang = string.IsNullOrWhiteSpace(targetLang) ? "en" : targetLang.ToLowerInvariant();
 
             // Aynı dil seçildiyse doğrudan metni dön
-            if (sourceLang.Equals(targetLang, StringComparison.OrdinalIgnoreCase))
+            if (!sourceLang.Equals("auto", StringComparison.OrdinalIgnoreCase) &&
+                sourceLang.Equals(targetLang, StringComparison.OrdinalIgnoreCase))
             {
-                return text;
+                return new DirectTranslationResult
+                {
+                    IsSuccess = true,
+                    TranslatedText = text,
+                    DetectedSourceLanguage = sourceLang
+                };
             }
 
+            string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+            string[] lines = normalized.Split('\n');
+            var translatedLines = new List<string>(lines.Length);
+            string? detectedSourceLang = sourceLang.Equals("auto", StringComparison.OrdinalIgnoreCase) ? null : sourceLang;
+
+            foreach (string line in lines)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    translatedLines.Add("");
+                    continue;
+                }
+
+                List<string> chunks = Encoding.UTF8.GetByteCount(line) <= GoogleMaxChunkBytes
+                    ? new List<string> { line }
+                    : SplitByBytes(line, GoogleMaxChunkBytes);
+
+                var translatedChunks = new List<string>(chunks.Count);
+
+                foreach (string chunk in chunks)
+                {
+                    var googleRes = await TryGoogleDirectChunkAsync(chunk, sourceLang, targetLang);
+                    if (!string.IsNullOrEmpty(googleRes?.TranslatedText))
+                    {
+                        if (string.IsNullOrWhiteSpace(detectedSourceLang) &&
+                            !string.IsNullOrWhiteSpace(googleRes.DetectedSourceLanguage))
+                        {
+                            detectedSourceLang = googleRes.DetectedSourceLanguage;
+                        }
+                        translatedChunks.Add(googleRes.TranslatedText!);
+                        continue;
+                    }
+
+                    string? myMemoryRes = await TryMyMemoryDirectAsync(chunk, sourceLang, targetLang);
+                    if (!string.IsNullOrEmpty(myMemoryRes))
+                    {
+                        translatedChunks.Add(myMemoryRes!);
+                        continue;
+                    }
+
+                    return new DirectTranslationResult
+                    {
+                        IsSuccess = false,
+                        ErrorMessage = "Hata: Ücretsiz çeviri servislerine ulaşılamadı. İnternet bağlantınızı kontrol edin veya Ayarlar'dan Gemini sağlayıcısını seçin."
+                    };
+                }
+
+                translatedLines.Add(string.Join(" ", translatedChunks));
+            }
+
+            return new DirectTranslationResult
+            {
+                IsSuccess = true,
+                TranslatedText = string.Join(Environment.NewLine, translatedLines),
+                DetectedSourceLanguage = detectedSourceLang
+            };
+        }
+
+        private static async Task<GoogleTranslationResult?> TryGoogleDirectChunkAsync(string chunk, string sourceLang, string targetLang)
+        {
             try
             {
                 string uri = "https://clients5.google.com/translate_a/t" +
                              "?client=dict-chrome-ex" +
                              "&sl=" + Uri.EscapeDataString(sourceLang) +
                              "&tl=" + Uri.EscapeDataString(targetLang) +
-                             "&q=" + Uri.EscapeDataString(text);
+                             "&q=" + Uri.EscapeDataString(chunk);
 
                 using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(12));
                 using var request = new HttpRequestMessage(HttpMethod.Get, uri);
@@ -78,32 +167,50 @@ namespace YaziciCS.Services
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
 
                 var response = await HttpClient.SendAsync(request, cts.Token);
-                if (response.IsSuccessStatusCode)
-                {
-                    string json = await response.Content.ReadAsStringAsync();
-                    var res = ParseGoogleKeylessResult(json);
-                    if (!string.IsNullOrEmpty(res?.TranslatedText))
-                    {
-                        return res.TranslatedText;
-                    }
-                }
-            }
-            catch { }
+                if (!response.IsSuccessStatusCode) return null;
 
-            // MyMemory yedeği
+                string json = await response.Content.ReadAsStringAsync();
+                return ParseGoogleKeylessResult(json);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static async Task<string?> TryMyMemoryDirectAsync(string text, string sourceLang, string targetLang)
+        {
             try
             {
-                string langPair = $"{sourceLang}|{targetLang}";
-                string uri = "https://api.mymemory.translated.net/get?q=" + Uri.EscapeDataString(text) +
-                             "&langpair=" + Uri.EscapeDataString(langPair);
-                using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(12));
-                string json = await HttpClient.GetStringAsync(uri, cts.Token);
-                string? part = ParseMyMemoryResponse(json, text);
-                if (!string.IsNullOrEmpty(part)) return part!;
-            }
-            catch { }
+                string mmSource = sourceLang.Equals("auto", StringComparison.OrdinalIgnoreCase) ? "autodetect" : sourceLang;
+                string langPair = $"{mmSource}|{targetLang}";
+                string email = SettingsManager.Current.TranslationEmail;
 
-            return "Sonuç bulunamadı.";
+                List<string> chunks = SplitByBytes(text, MyMemoryMaxChunkBytes);
+                var translatedParts = new List<string>(chunks.Count);
+
+                foreach (string chunk in chunks)
+                {
+                    string uri = "https://api.mymemory.translated.net/get?q=" + Uri.EscapeDataString(chunk) +
+                                 "&langpair=" + Uri.EscapeDataString(langPair);
+                    if (!string.IsNullOrWhiteSpace(email))
+                    {
+                        uri += "&de=" + Uri.EscapeDataString(email);
+                    }
+
+                    using var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(12));
+                    string json = await HttpClient.GetStringAsync(uri, cts.Token);
+                    string? part = ParseMyMemoryResponse(json, chunk);
+                    if (string.IsNullOrEmpty(part)) return null;
+                    translatedParts.Add(part!);
+                }
+
+                return string.Join(" ", translatedParts.Where(p => !string.IsNullOrWhiteSpace(p)));
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         internal static string DetectTargetLanguage(string text, string foreignLang = "en")
@@ -354,7 +461,13 @@ namespace YaziciCS.Services
                 if (value.Equals("tr", StringComparison.OrdinalIgnoreCase) ||
                     value.Equals("en", StringComparison.OrdinalIgnoreCase) ||
                     value.Equals("fr", StringComparison.OrdinalIgnoreCase) ||
-                    value.Equals("nl", StringComparison.OrdinalIgnoreCase))
+                    value.Equals("nl", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("de", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("es", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("it", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("ru", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("ar", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("pt", StringComparison.OrdinalIgnoreCase))
                 {
                     return value.ToLowerInvariant();
                 }

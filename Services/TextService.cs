@@ -192,16 +192,29 @@ namespace YaziciCS.Services
             catch { }
         }
 
-        // Updated prioritized model list with stable flash fallbacks
+        // Güncel, hızlı ve aktif Gemini model öncelik listesi (metin işlemleri için)
         internal static List<string> GetPrioritizedModels()
         {
             return new List<string>
             {
-                "gemini-2.5-flash",
-                "gemini-2.0-flash",
-                "models/gemini-3.8-flash",
-                "models/gemini-3.6-flash",
-                "gemini-1.5-flash"
+                "gemini-flash-lite-latest",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash"
+            };
+        }
+
+        // Ses tanıma (STT) için hızlı ve ses destekli Gemini model öncelik listesi
+        internal static List<string> GetPrioritizedAudioModels()
+        {
+            return new List<string>
+            {
+                "gemini-flash-lite-latest",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-transcribe",
+                "gemini-3.8-flash"
             };
         }
 
@@ -314,5 +327,68 @@ namespace YaziciCS.Services
 
         public static Task<string> TranslateFrenchTextAsync(string text) => TranslateTextAsync(text, "fr");
         public static Task<string> TranslateDutchTextAsync(string text) => TranslateTextAsync(text, "nl");
+
+        /// <summary>
+        /// Metin Çeviri penceresi için seçili kaynak ve hedef diller arasında çeviri yapar.
+        /// Ayarlarda Gemini seçili ve API anahtarı varsa Gemini kullanır, hata durumunda ücretsiz servise düşer.
+        /// </summary>
+        public static async Task<FreeTranslationService.DirectTranslationResult> TranslateDirectTextAsync(
+            string text, string sourceLang, string targetLang)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return new FreeTranslationService.DirectTranslationResult { IsSuccess = true, TranslatedText = "" };
+            }
+
+            string normalizedSource = string.IsNullOrWhiteSpace(sourceLang) ? "auto" : sourceLang.ToLowerInvariant();
+            string normalizedTarget = string.IsNullOrWhiteSpace(targetLang) ? "en" : targetLang.ToLowerInvariant();
+
+            string provider = SettingsManager.Current.TranslationProvider ?? "free";
+            if (provider.Equals("gemini", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(SettingsManager.Current.GeminiApiKey))
+            {
+                string sourceName = GetLanguageDisplayName(normalizedSource);
+                string targetName = GetLanguageDisplayName(normalizedTarget);
+                string sourceClause = normalizedSource.Equals("auto", StringComparison.OrdinalIgnoreCase)
+                    ? "Detect the source language automatically and translate the text"
+                    : $"Translate the text from {sourceName}";
+
+                string prompt =
+                    $"You are a professional translator. {sourceClause} into natural, fluent {targetName}.\n" +
+                    "Rules: Preserve the original meaning, tone, paragraphs, and line breaks. " +
+                    "Do not add explanations, notes, or surrounding quotes. Return ONLY the translated text.\n" +
+                    $"Text:\n\"\"\"\n{text}\n\"\"\"";
+
+                string geminiResult = await CallGeminiAsync(prompt, text);
+                if (!string.IsNullOrWhiteSpace(geminiResult) &&
+                    !geminiResult.StartsWith("Hiçbir model", StringComparison.OrdinalIgnoreCase) &&
+                    !geminiResult.StartsWith("Bilgi:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new FreeTranslationService.DirectTranslationResult
+                    {
+                        IsSuccess = true,
+                        TranslatedText = geminiResult,
+                        DetectedSourceLanguage = normalizedSource.Equals("auto", StringComparison.OrdinalIgnoreCase) ? null : normalizedSource
+                    };
+                }
+            }
+
+            return await FreeTranslationService.TranslateDirectDetailedAsync(text, normalizedSource, normalizedTarget);
+        }
+
+        private static string GetLanguageDisplayName(string langCode) => langCode.ToLowerInvariant() switch
+        {
+            "tr" => "Turkish",
+            "en" => "English",
+            "fr" => "French",
+            "nl" => "Dutch (Flemish / Nederlands)",
+            "de" => "German",
+            "es" => "Spanish",
+            "it" => "Italian",
+            "ru" => "Russian",
+            "ar" => "Arabic",
+            "pt" => "Portuguese",
+            _ => langCode
+        };
     }
 }

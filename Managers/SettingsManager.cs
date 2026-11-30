@@ -49,11 +49,26 @@ namespace YaziciCS.Managers
         [JsonPropertyName("stt_provider")]
         public string SttProvider { get; set; } = "local";
 
+        [JsonPropertyName("stt_language")]
+        public string SttLanguage { get; set; } = "tr";
+
+        [JsonPropertyName("stt_auto_improve")]
+        public bool SttAutoImprove { get; set; } = false;
+
+        [JsonPropertyName("stt_fallback_to_local")]
+        public bool SttFallbackToLocal { get; set; } = false;
+
         [JsonPropertyName("dictionary_source_lang")]
         public string DictionarySourceLang { get; set; } = "tr";
 
         [JsonPropertyName("dictionary_target_lang")]
         public string DictionaryTargetLang { get; set; } = "en";
+
+        [JsonPropertyName("translate_source_lang")]
+        public string TranslateSourceLang { get; set; } = "auto";
+
+        [JsonPropertyName("translate_target_lang")]
+        public string TranslateTargetLang { get; set; } = "en";
 
         [JsonIgnore]
         public string GeminiApiKey { get; set; } = "";

@@ -72,6 +72,22 @@ namespace YaziciCS.UI
             UpdateTheme();
         }
 
+        private void Window_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            // Fare menü üzerindeyken otomatik kapanma sayacını duraklat
+            hideTimer.Stop();
+        }
+
+        private void Window_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
+        {
+            if (IsVisible && !isHiding)
+            {
+                int durationSec = Math.Max(2, SettingsManager.Current.FloatingMenuDuration);
+                hideTimer.Interval = TimeSpan.FromSeconds(durationSec);
+                hideTimer.Start();
+            }
+        }
+
         public void UpdateTheme()
         {
             try
@@ -318,6 +334,14 @@ namespace YaziciCS.UI
             SelectionManager.NotifyActionExecuted();
             HideMenu(actionExecuted: true);
             await ActionHandler.HandleTranslateDutchClipboardAsync(triggerCopy: false, sourceText: source);
+        }
+
+        private async void BtnDictionary_Click(object sender, RoutedEventArgs e)
+        {
+            string? source = SelectionManager.GetSelectedText();
+            SelectionManager.NotifyActionExecuted();
+            HideMenu(actionExecuted: true);
+            await ActionHandler.HandleLookupDictionaryAsync(sourceText: source);
         }
     }
 }

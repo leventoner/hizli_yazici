@@ -25,8 +25,13 @@ namespace YaziciCS.UI
                 TranslationProvider = SettingsManager.Current.TranslationProvider,
                 TranslationEmail = SettingsManager.Current.TranslationEmail,
                 SttProvider = SettingsManager.Current.SttProvider,
+                SttLanguage = SettingsManager.Current.SttLanguage,
+                SttAutoImprove = SettingsManager.Current.SttAutoImprove,
+                SttFallbackToLocal = SettingsManager.Current.SttFallbackToLocal,
                 DictionarySourceLang = SettingsManager.Current.DictionarySourceLang,
                 DictionaryTargetLang = SettingsManager.Current.DictionaryTargetLang,
+                TranslateSourceLang = SettingsManager.Current.TranslateSourceLang,
+                TranslateTargetLang = SettingsManager.Current.TranslateTargetLang,
                 GeminiApiKey = SettingsManager.Current.GeminiApiKey
             };
 
@@ -41,12 +46,41 @@ namespace YaziciCS.UI
             Current.SttDuration = System.Math.Clamp(Current.SttDuration, 3, 600);
             SettingsManager.Current = Current;
             SettingsManager.Save();
+            if (string.Equals(Current.SttProvider, "gemini", System.StringComparison.OrdinalIgnoreCase))
+            {
+                YaziciCS.Services.AudioService.ReleaseLocalModel();
+            }
             Close();
         }
 
         private void BtnCancel_Click(object sender, RoutedEventArgs e)
         {
             Close();
+        }
+
+        private void ColorSwatch_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is System.Windows.Controls.Button btn && btn.Tag is string hex)
+            {
+                Current.ColorTheme = hex;
+                TxtColorTheme.Text = hex;
+            }
+        }
+
+        private void Header_MouseLeftButtonDown(object sender, System.Windows.Input.MouseButtonEventArgs e)
+        {
+            if (e.LeftButton == System.Windows.Input.MouseButtonState.Pressed)
+            {
+                try { DragMove(); } catch { }
+            }
+        }
+
+        private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (e.Key == System.Windows.Input.Key.Escape)
+            {
+                Close();
+            }
         }
     }
 }

@@ -68,14 +68,55 @@ namespace YaziciCS.UI
             _timer.Tick += Timer_Tick;
         }
 
+        private string _selectedLanguage = "tr";
+
         private void Window_Loaded(object sender, RoutedEventArgs e)
         {
             _recPulseStoryboard = TryFindResource("RecPulseStoryboard") as Storyboard;
+
+            _selectedLanguage = (SettingsManager.Current.SttLanguage ?? "tr").ToLowerInvariant();
+            UpdateProviderAndLanguageUI();
 
             CenterOnScreen();
             BringToFront();
 
             AudioService.AudioLevelChanged += OnAudioLevelChanged;
+        }
+
+        private void UpdateProviderAndLanguageUI()
+        {
+            bool isGemini = (SettingsManager.Current.SttProvider ?? "local")
+                .Equals("gemini", StringComparison.OrdinalIgnoreCase);
+
+            TxtProviderBadge.Text = isGemini ? "Gemini AI" : "Lokal Whisper";
+            ProviderBadge.Background = new SolidColorBrush(
+                (Color)ColorConverter.ConvertFromString(isGemini ? "#1E1B4B" : "#1E293B"));
+            ProviderBadge.BorderBrush = new SolidColorBrush(
+                (Color)ColorConverter.ConvertFromString(isGemini ? "#6366F1" : "#475569"));
+            TxtProviderBadge.Foreground = new SolidColorBrush(
+                (Color)ColorConverter.ConvertFromString(isGemini ? "#A5B4FC" : "#94A3B8"));
+
+            var langButtons = new[] { BtnLangTr, BtnLangAuto, BtnLangEn, BtnLangFr, BtnLangNl };
+            foreach (var btn in langButtons)
+            {
+                bool active = btn.Tag is string tag && tag.Equals(_selectedLanguage, StringComparison.OrdinalIgnoreCase);
+                btn.Background = new SolidColorBrush(
+                    (Color)ColorConverter.ConvertFromString(active ? "#2563EB" : "#1E293B"));
+                btn.Foreground = new SolidColorBrush(
+                    (Color)ColorConverter.ConvertFromString(active ? "#FFFFFF" : "#94A3B8"));
+                btn.FontWeight = active ? FontWeights.Bold : FontWeights.SemiBold;
+            }
+        }
+
+        private void BtnLang_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is Button btn && btn.Tag is string lang)
+            {
+                _selectedLanguage = lang;
+                SettingsManager.Current.SttLanguage = lang;
+                SettingsManager.Save();
+                UpdateProviderAndLanguageUI();
+            }
         }
 
         public void CenterOnScreen()
@@ -204,7 +245,8 @@ namespace YaziciCS.UI
             try { _recPulseStoryboard?.Begin(); } catch { }
 
             ResultBorder.Visibility = Visibility.Collapsed;
-            Height = 310;
+            Height = 335;
+            UpdateProviderAndLanguageUI();
 
             _tempFilePath = Path.Combine(Path.GetTempPath(), $"yazici_voice_{Guid.NewGuid():N}.wav");
             _recordingTask = AudioService.RecordAudioAsync(_tempFilePath, 600);
@@ -223,7 +265,13 @@ namespace YaziciCS.UI
             _recPulseStoryboard?.Stop();
             BtnStop.IsEnabled = false;
 
-            TxtStatus.Text = "Metne Çevriliyor... (Lokal AI)";
+            bool isGemini = (SettingsManager.Current.SttProvider ?? "local")
+                .Equals("gemini", StringComparison.OrdinalIgnoreCase);
+            bool autoImprove = SettingsManager.Current.SttAutoImprove;
+            string engineName = isGemini ? "Gemini AI" : "Lokal Whisper";
+            TxtStatus.Text = autoImprove
+                ? $"Ses temizleniyor ve metne çevriliyor... ({engineName})"
+                : $"Metne çevriliyor... ({engineName})";
             StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8)); // Camgöbeği Mavi
             ResetWaveformBars();
 
@@ -253,8 +301,8 @@ namespace YaziciCS.UI
                 return;
             }
 
-            // Metne çevir
-            string transcribed = await AudioService.TranscribeAudioAsync(_tempFilePath);
+            // Metne çevir (seçili dil + ön işleme + otomatik düzeltme)
+            string transcribed = await AudioService.TranscribeAudioAsync(_tempFilePath, _selectedLanguage);
 
             // Geçici dosyayı temizle
             try
@@ -263,20 +311,14 @@ namespace YaziciCS.UI
             }
             catch { }
 
-            if (!string.IsNullOrWhiteSpace(transcribed) &&
-                !transcribed.StartsWith("Hata") &&
-                !transcribed.StartsWith("API Hatası") &&
-                !transcribed.StartsWith("Bağlantı") &&
-                !transcribed.StartsWith("Ses algılanamadı") &&
-                !transcribed.StartsWith("Ses anlaşılamadı") &&
-                !transcribed.StartsWith("Lokal Ses Tanıma Hatası"))
+            if (!AudioService.IsTranscriptionError(transcribed))
             {
                 // Panoya otomatik kopyala
                 await TextService.SetClipboardTextAsync(transcribed);
 
                 TxtResult.Text = transcribed;
                 ResultBorder.Visibility = Visibility.Visible;
-                Height = 370;
+                Height = 395;
 
                 TxtStatus.Text = "Tamamlandı (Panoya Kopyalandı)";
                 StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x10, 0xB9, 0x81)); // Zümrüt Yeşil
@@ -305,6 +347,38 @@ namespace YaziciCS.UI
             {
                 await TextService.SetClipboardTextAsync(TxtResult.Text);
                 ActionHandler.ShowNotification?.Invoke("Panoya Kopyalandı!", TxtResult.Text, "#2ecc71");
+            }
+        }
+
+        private void BtnTranslateVoice_Click(object sender, RoutedEventArgs e)
+        {
+            string text = (TxtResult.Text ?? "").Trim();
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                ActionHandler.OpenTextTranslateUI?.Invoke(text, "auto", null);
+            }
+        }
+
+        private void Window_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                BtnClose_Click(this, new RoutedEventArgs());
+                return;
+            }
+
+            if (e.Key == Key.Space && !TxtResult.IsKeyboardFocused)
+            {
+                e.Handled = true;
+                if (AudioService.IsRecording)
+                {
+                    BtnStop_Click(this, new RoutedEventArgs());
+                }
+                else if (BtnStart.Visibility == Visibility.Visible)
+                {
+                    StartRecording();
+                }
             }
         }
     }
